@@ -441,15 +441,38 @@ pub(crate) fn secret_key_patch(current: &Secret, key: &str, change: SecretKeyCha
     Ok(serde_json::json!({ "metadata": { "resourceVersion": resource_version }, "data": data }))
 }
 
+/// Refuses a change to a Secret an ExternalSecret writes.
+///
+/// ESO puts its store's values back over any other change at the next
+/// refresh, so the change would not last — and until then the Secret would
+/// disagree with the store it mirrors. The value is changed in the store
+/// instead. When the ExternalSecrets could not be listed it is refused too:
+/// whether one writes it is not known.
+fn refuse_external_secret_target(current: &Secret, targeting: Result<Vec<String>, String>) -> Result<(), String> {
+    let targeting = targeting.map_err(|e| format!("Couldn't check whether an ExternalSecret writes this Secret, so it was not changed: {e}"))?;
+    let writers = crate::external_secrets::external_secrets_writing(current, &targeting);
+    if writers.is_empty() {
+        return Ok(());
+    }
+    let (noun, verb) = if writers.len() == 1 { ("ExternalSecret", "writes") } else { ("ExternalSecrets", "write") };
+    Err(format!(
+        "{noun} {} {verb} this Secret from its store, so it can't be changed here: ESO would put the store's value back at its next refresh. Change the value in the store, then let the ExternalSecret sync.",
+        writers.join(", ")
+    ))
+}
+
 /// Adds, changes or removes one key of a Secret.
 ///
 /// The only way this app writes a Secret, and narrower on purpose than the
-/// YAML editor, which refuses them: see `secret_key_patch`.
+/// YAML editor, which refuses them: see `secret_key_patch`, and
+/// `refuse_external_secret_target`.
 pub async fn set_secret_key(context_name: &str, namespace: &str, name: &str, key: &str, change: SecretKeyChange<'_>, resource_version: &str) -> Result<String, String> {
     require_write()?;
     let client = client_for_context(context_name).await?;
-    let api: Api<Secret> = Api::namespaced(client, namespace);
-    let current = api.get(name).await.map_err(|e| describe_secret_error(namespace, e))?;
+    let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let (current, targeting) = tokio::join!(api.get(name), crate::external_secrets::external_secrets_targeting(&client, namespace, name));
+    let current = current.map_err(|e| describe_secret_error(namespace, e))?;
+    refuse_external_secret_target(&current, targeting)?;
     let patch = secret_key_patch(&current, key, change, resource_version)?;
     api.patch(name, &PatchParams::default(), &Patch::Merge(&patch)).await.map_err(|e| describe_secret_error(namespace, e))?;
     let what = match change {
@@ -527,6 +550,37 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_an_external_secret_writes_is_not_changed() {
+        let plain = secret("Opaque", &["password"], false);
+        assert!(refuse_external_secret_target(&plain, Ok(vec![])).is_ok());
+
+        // Merge or Orphan: named as the target, not owning it.
+        let err = refuse_external_secret_target(&plain, Ok(vec!["db".into()])).unwrap_err();
+        assert!(err.starts_with("ExternalSecret db writes this Secret"), "{err}");
+
+        // Owner, ESO's default — refused even before the list is consulted,
+        // and named once when it is both.
+        let mut owned = plain.clone();
+        owned.metadata.owner_references = Some(vec![OwnerReference {
+            api_version: "external-secrets.io/v1beta1".into(),
+            kind: "ExternalSecret".into(),
+            name: "db".into(),
+            ..Default::default()
+        }]);
+        assert!(refuse_external_secret_target(&owned, Ok(vec![])).unwrap_err().contains("ExternalSecret db writes"));
+        let err = refuse_external_secret_target(&owned, Ok(vec!["db".into(), "extra".into()])).unwrap_err();
+        assert!(err.starts_with("ExternalSecrets db, extra write"), "{err}");
+
+        // A kind of the same name from another group is not ESO.
+        let mut other = plain.clone();
+        other.metadata.owner_references = Some(vec![OwnerReference { api_version: "example.io/v1".into(), kind: "ExternalSecret".into(), name: "x".into(), ..Default::default() }]);
+        assert!(refuse_external_secret_target(&other, Ok(vec![])).is_ok());
+
+        // Not knowing is not leave to write.
+        assert!(refuse_external_secret_target(&plain, Err("forbidden".into())).unwrap_err().contains("Couldn't check"));
+    }
+
+    #[test]
     fn a_secret_value_is_text_or_base64() {
         assert_eq!(decode_secret_value("p@ss\n", false).unwrap(), b"p@ss\n");
         assert_eq!(decode_secret_value("AP8Q\n", true).unwrap(), vec![0x00, 0xff, 0x10], "whitespace in pasted base64 is ignored");
@@ -583,6 +637,62 @@ mod tests {
         );
         assert!(has(&added, probe) && !has(&removed, &first) && others_kept && refused);
         assert!(stored.metadata.resource_version.as_deref() == Some(rv.as_str()) && !has(&stored, probe), "a dry run stored something");
+    }
+
+    /// Sends a key edit through `set_secret_key`, write mode on, for the
+    /// target of every ExternalSecret and for as many Secrets no ExternalSecret
+    /// writes. Each edit is held to resourceVersion "1", which no live Secret
+    /// is at: whichever check stops it, nothing reaches the API server as a
+    /// patch. The first must be refused for the ExternalSecret, the others get
+    /// past that check and stop at the version. Prints counts only.
+    /// EXTERNAL_SECRET_EDIT_TEST_CONTEXT=<context> cargo test --lib
+    /// mutate::tests::external_secret_targets_are_refused_against_a_live_cluster -- --ignored --exact --nocapture
+    #[tokio::test]
+    #[ignore = "needs a reachable cluster with ESO; set EXTERNAL_SECRET_EDIT_TEST_CONTEXT to run"]
+    async fn external_secret_targets_are_refused_against_a_live_cluster() {
+        let Ok(ctx) = std::env::var("EXTERNAL_SECRET_EDIT_TEST_CONTEXT") else { return };
+        let _write_mode = write_mode_guard();
+        let client = client_for_context(&ctx).await.unwrap();
+        let externals = crate::external_secrets::get_external_secrets(&ctx).await.unwrap().external_secrets;
+        let all: Api<Secret> = Api::all(client);
+        let secrets = all.list(&kube::api::ListParams::default().fields("type=Opaque")).await.unwrap().items;
+        let targets: std::collections::BTreeSet<(String, String)> = externals.iter().map(|e| (e.namespace.clone(), e.target_name.clone())).collect();
+        let exists = |ns: &str, name: &str| secrets.iter().any(|s| s.metadata.namespace.as_deref() == Some(ns) && s.metadata.name.as_deref() == Some(name));
+        let written: Vec<_> = targets.iter().filter(|(ns, name)| exists(ns, name)).take(10).collect();
+        let free: Vec<(String, String)> = secrets
+            .iter()
+            .filter(|s| s.metadata.owner_references.is_none() && s.metadata.namespace.as_deref() != Some("kube-system"))
+            .map(|s| (s.metadata.namespace.clone().unwrap(), s.metadata.name.clone().unwrap()))
+            .filter(|t| !targets.contains(t))
+            .take(written.len().max(3))
+            .collect();
+
+        set_write_enabled(true);
+        let (mut refused, mut named_in_panel, mut passed, mut other) = (0, 0, 0, Vec::new());
+        for (ns, name) in &written {
+            let err = set_secret_key(&ctx, ns, name, "fleet-dashboard-probe", SecretKeyChange::Add(b"x"), "1").await.unwrap_err();
+            refused += usize::from(err.contains("writes this Secret") || err.contains("write this Secret"));
+            let o = crate::secrets::get_secret_detail(&ctx, ns, name).await.unwrap().overview;
+            named_in_panel += usize::from(!o.external_secrets.is_empty() && o.external_secrets_error.is_none());
+        }
+        for (ns, name) in &free {
+            match set_secret_key(&ctx, ns, name, "fleet-dashboard-probe", SecretKeyChange::Add(b"x"), "1").await {
+                Err(e) if e.starts_with(SECRET_CHANGED) => passed += 1,
+                Err(e) => other.push(e.chars().take(80).collect::<String>()),
+                Ok(_) => panic!("a write was made"),
+            }
+        }
+        set_write_enabled(false);
+        println!(
+            "external_secrets={} targets_present={} refused={refused} named_in_panel={named_in_panel} free={} passed_to_version_check={passed} other_errors={}",
+            externals.len(),
+            written.len(),
+            free.len(),
+            other.len()
+        );
+        assert!(!written.is_empty(), "no ExternalSecret target to probe");
+        assert_eq!((refused, named_in_panel), (written.len(), written.len()));
+        assert_eq!(passed, free.len(), "{other:?}");
     }
 
     fn pod_with(owner: Option<&str>, phase: Option<&str>, mirror: bool) -> Pod {

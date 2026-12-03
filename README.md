@@ -486,9 +486,12 @@ keeps values masked until you reveal one, and forgets them when it closes.
 In write mode it also changes a Secret one key at a time — edit a value,
 add a key or remove one — each held to the version it was read at, so a
 Secret changed since is refused rather than overwritten; the confirmation
-says when an owner (an ExternalSecret, Helm, cert-manager) will put its own
-value back, and that pods reading it as env vars need a restart. Immutable
-Secrets and Helm's release records are never written. Helm's own release Secrets are listed without their contents,
+says when an owner (Helm, cert-manager) will put its own value back, and that
+pods reading it as env vars need a restart. Immutable Secrets, Helm's release
+records and Secrets an ExternalSecret writes (one that owns it or names it as
+its target) are never written: ESO would put its store's value back, so the
+panel links the ExternalSecret instead. Checking needs `list` on
+`externalsecrets`; when that fails, the Secret is left unchanged. Helm's own release Secrets are listed without their contents,
 which the Helm tab already shows. ServiceAccounts shows each account's Azure
 workload identity (its client ID), image pull secrets and whether it mounts a
 token. ExternalSecrets lists External Secrets Operator's syncs with their

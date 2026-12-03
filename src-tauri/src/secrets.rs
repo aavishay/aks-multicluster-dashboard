@@ -149,12 +149,22 @@ async fn get_secret(context_name: &str, namespace: &str, name: &str) -> Result<S
     api.get(name).await.map_err(|e| format!("Failed to get Secret '{name}': {e}"))
 }
 
+/// The Secret, and the ExternalSecrets in its namespace that write it — so the
+/// panel can say its keys can't be changed here before anyone tries.
 pub async fn get_secret_detail(context_name: &str, namespace: &str, name: &str) -> Result<SecretDetail, String> {
-    let secret = get_secret(context_name, namespace, name).await?;
+    let client = client_for_context(context_name).await?;
+    let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let (secret, targeting) = tokio::join!(api.get(name), crate::external_secrets::external_secrets_targeting(&client, namespace, name));
+    let secret = secret.map_err(|e| format!("Failed to get Secret '{name}': {e}"))?;
+    let mut overview = overview_of(&secret);
+    match targeting {
+        Ok(names) => overview.external_secrets = crate::external_secrets::external_secrets_writing(&secret, &names),
+        Err(e) => overview.external_secrets_error = Some(e),
+    }
     Ok(SecretDetail {
         keys: keys_of(&secret),
         manifest: redacted_manifest(&secret)?,
-        overview: overview_of(&secret),
+        overview,
         resource_version: secret.metadata.resource_version.clone().unwrap_or_default(),
     })
 }
@@ -235,6 +245,10 @@ pub(crate) fn overview_of(s: &Secret) -> SecretOverview {
         cert_manager_issuer: annotation("cert-manager.io/issuer-name"),
         cert_manager_issuer_kind: annotation("cert-manager.io/issuer-kind"),
         service_account: annotation("kubernetes.io/service-account.name"),
+        // Its owners only: the ones that name it as their target take a list,
+        // which `get_secret_detail` adds.
+        external_secrets: crate::external_secrets::external_secrets_writing(s, &[]),
+        external_secrets_error: None,
         certificates,
         registries,
     }
@@ -436,6 +450,7 @@ mod tests {
         let o = overview_of(&s);
         assert_eq!(o.registries, vec!["ghcr.io", "myacr.azurecr.io"]);
         assert_eq!(o.owners, vec![SecretOwner { kind: "ExternalSecret".into(), name: "acr".into() }]);
+        assert_eq!(o.external_secrets, vec!["acr"], "an ExternalSecret that owns it writes it");
         let json = serde_json::to_string(&o).unwrap();
         assert!(!json.contains(PASSWORD) && !json.contains(TOKEN), "a value leaked: {json}");
     }

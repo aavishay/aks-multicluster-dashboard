@@ -4834,6 +4834,13 @@ function secretNotEditable(sd: SecretDetailState): string | null {
   if (!sd.detail) return "Loading…";
   if (sd.detail.overview.secret_type === "helm.sh/release.v1") return "A Helm release record: changing it would corrupt the release. Use helm.";
   if (sd.detail.overview.immutable) return "Immutable: its keys can't be changed. Create a new Secret and point its consumers at it.";
+  const es = sd.detail.overview.external_secrets;
+  if (es.length) {
+    return `Written by ExternalSecret ${es.join(", ")}: its keys can't be changed here, since ESO puts the store's values back at its next refresh. Change the value in the store.`;
+  }
+  if (sd.detail.overview.external_secrets_error) {
+    return `Its keys can't be changed here: whether an ExternalSecret writes it couldn't be checked (${sd.detail.overview.external_secrets_error}).`;
+  }
   return null;
 }
 
@@ -11772,11 +11779,17 @@ function renderSecretKeyEditor(e: SecretKeyEdit): string {
     </div>`;
 }
 
+function externalSecretLink(sd: SecretDetailState, name: string): string {
+  return `<button type="button" onclick="window.__app.openExternalSecretDetail(${jsArg(sd.ctx)},${jsArg(sd.namespace)},${jsArg(name)})" class="text-series-blue hover:underline">${esc(name)}</button>`;
+}
+
 function renderSecretKeysView(sd: SecretDetailState): string {
   if (sd.detailError) return `<div class="text-sm text-status-critical">${esc(sd.detailError)}</div>`;
   if (!sd.detail) return `<div class="text-sm text-ink-muted">Loading…</div>`;
 
   const notEditable = secretNotEditable(sd);
+  // Linked here, where the missing Edit buttons would otherwise go unexplained.
+  const writers = sd.detail.overview.immutable || sd.detail.overview.secret_type === "helm.sh/release.v1" ? [] : sd.detail.overview.external_secrets;
   const edit = sd.edit;
   const newCard = edit?.isNew
     ? `<div class="rounded-md border border-series-blue bg-surface-2 p-3"><div class="mb-2 text-xs font-medium text-ink-primary">New key</div>${renderSecretKeyEditor(edit)}</div>`
@@ -11785,7 +11798,13 @@ function renderSecretKeysView(sd: SecretDetailState): string {
   if (sd.detail.keys.length === 0) {
     return `
       <div class="flex flex-col gap-2">
-        <div class="flex items-center justify-between gap-2"><div class="text-sm text-ink-muted">This Secret has no keys.</div>${addButton}</div>
+        <div class="flex items-center justify-between gap-2"><div class="text-sm text-ink-muted">This Secret has no keys.${
+          writers.length
+            ? ` <span class="text-xs">Written by ExternalSecret ${writers.map((w) => externalSecretLink(sd, w)).join(", ")}: change it in the store.</span>`
+            : notEditable && notEditable !== "Loading…"
+              ? ` <span class="text-xs">${esc(notEditable)}</span>`
+              : ""
+        }</div>${addButton}</div>
         ${newCard}
       </div>`;
   }
@@ -11866,7 +11885,11 @@ function renderSecretKeysView(sd: SecretDetailState): string {
     <div class="flex flex-col gap-2">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="min-w-0 text-xs text-ink-muted">Values stay hidden until you reveal one, and are fetched only then. Closing this panel forgets every revealed value. ↑ ↓ pick a key, Enter reveals or hides it.${
-          notEditable && notEditable !== "Loading…" ? ` ${esc(notEditable)}` : " In write mode, Edit changes one key at a time."
+          writers.length
+            ? ` Written by ExternalSecret ${writers.map((w) => externalSecretLink(sd, w)).join(", ")}: its keys can't be changed here, since ESO puts the store's values back at its next refresh. Change the value in the store.`
+            : notEditable && notEditable !== "Loading…"
+              ? ` ${esc(notEditable)}`
+              : " In write mode, Edit changes one key at a time."
         }</div>
         <div class="flex items-center gap-2">${addButton}${search}</div>
       </div>
@@ -11950,6 +11973,10 @@ function renderSecretOverviewView(sd: SecretDetailState): string {
   const helmRow = o.helm_release ? state.helm.get(ctx)?.find((r) => r.namespace === (o.helm_namespace || namespace) && r.name === o.helm_release) : undefined;
   const writers = [
     ...o.owners.map((w) => overviewRow(w.kind, `${ownerLink(w.kind, w.name)} <span class="text-xs text-ink-muted">owns it</span>`)),
+    // Merge and Orphan: ESO writes it without owning it.
+    ...o.external_secrets
+      .filter((n) => !o.owners.some((w) => w.kind === "ExternalSecret" && w.name === n))
+      .map((n) => overviewRow("ExternalSecret", `${ownerLink("ExternalSecret", n)} <span class="text-xs text-ink-muted">writes it</span>`)),
     ...(o.helm_release
       ? [
           overviewRow(

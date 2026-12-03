@@ -650,6 +650,10 @@ export interface SecretOverview {
   cert_manager_issuer: string;
   cert_manager_issuer_kind: string;
   service_account: string;
+  /** The ExternalSecrets that write it: its keys can't be changed here while one does. */
+  external_secrets: string[];
+  /** Why the ExternalSecrets in its namespace could not be listed; its keys can't be changed then either. */
+  external_secrets_error: string | null;
   certificates: SecretCertificates[];
   /** Registry hosts only. */
   registries: string[];
