@@ -699,6 +699,8 @@ pub struct SecretDetail {
     pub manifest: ObjectManifest,
     /// What the panel's Overview shows — about the Secret, never its values.
     pub overview: SecretOverview,
+    /// The version read, which a key's edit is held to.
+    pub resource_version: String,
 }
 
 /// The certificates in one key, read in Rust; only their public metadata
@@ -756,6 +758,9 @@ pub struct SecretValue {
     /// Otherwise the raw bytes as base64 (a keystore, say), so a binary value
     /// can still be copied without being mangled into text.
     pub base64: Option<String>,
+    /// The Secret's version this value was read at: an edit of it is held to
+    /// that version, so a change made since is refused, not overwritten.
+    pub resource_version: String,
 }
 
 #[derive(Serialize, Clone, Debug)]

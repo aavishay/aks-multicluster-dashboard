@@ -222,6 +222,8 @@ pub fn run() {
             commands::set_node_schedulable,
             commands::drain_node,
             commands::apply_manifest,
+            commands::set_secret_key,
+            commands::remove_secret_key,
             commands::start_pod_exec,
             commands::send_pod_exec_stdin,
             commands::resize_pod_exec,

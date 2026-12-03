@@ -612,6 +612,8 @@ export interface SecretDetail {
   manifest: ObjectManifest;
   /** What the panel's Overview shows — about the Secret, never its values. */
   overview: SecretOverview;
+  /** The version read, which an edit of a key is held to. */
+  resource_version: string;
 }
 
 /** One certificate's public fields. Mirrors `CertificateInfo` in x509.rs. */
@@ -658,6 +660,8 @@ export interface SecretValue {
   bytes: number;
   text: string | null;
   base64: string | null;
+  /** The Secret's version this value was read at; an edit of it is held to that version. */
+  resource_version: string;
 }
 
 export interface HelmReleaseDetail {

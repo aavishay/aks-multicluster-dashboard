@@ -132,6 +132,30 @@ pub async fn apply_manifest(
     .await
 }
 
+/// Adds a key to a Secret (`add`), or gives one it has a new value. The value
+/// is text, or base64 for a binary one.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn set_secret_key(
+    context_name: String,
+    namespace: String,
+    name: String,
+    key: String,
+    value: String,
+    base64: bool,
+    add: bool,
+    resource_version: String,
+) -> Result<String, String> {
+    let bytes = mutate::decode_secret_value(&value, base64)?;
+    let change = if add { mutate::SecretKeyChange::Add(&bytes) } else { mutate::SecretKeyChange::Replace(&bytes) };
+    with_deadline(&context_name, mutate::set_secret_key(&context_name, &namespace, &name, &key, change, &resource_version)).await
+}
+
+#[tauri::command]
+pub async fn remove_secret_key(context_name: String, namespace: String, name: String, key: String, resource_version: String) -> Result<String, String> {
+    with_deadline(&context_name, mutate::set_secret_key(&context_name, &namespace, &name, &key, mutate::SecretKeyChange::Remove, &resource_version)).await
+}
+
 #[tauri::command]
 pub async fn drain_node(context_name: String, name: String) -> Result<DrainReport, String> {
     with_deadline(&context_name, mutate::drain_node(&context_name, &name)).await

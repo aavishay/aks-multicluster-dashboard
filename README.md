@@ -368,7 +368,7 @@ The Secrets tab needs more than that: both of those roles leave Secrets out
 on purpose, so with either one the tab shows a permission error for every
 cluster. It needs `list` and `get` on `secrets` — for example
 `Azure Kubernetes Service RBAC Writer`, or a role of your own that adds just
-those two verbs.
+those two verbs. Changing a key, in write mode, needs `patch` on `secrets` too.
 
 ## 3. Install dependencies and run
 
@@ -482,7 +482,13 @@ release, cert-manager, a ServiceAccount's token), a pull secret's registries,
 and every certificate it holds with its names, issuer and expiry, flagged once
 expired or within 30 days. Certificates are read in the backend and only their
 public fields reach the window. The Keys view shows each key's name and size,
-keeps values masked until you reveal one, and forgets them when it closes. Helm's own release Secrets are listed without their contents,
+keeps values masked until you reveal one, and forgets them when it closes.
+In write mode it also changes a Secret one key at a time — edit a value,
+add a key or remove one — each held to the version it was read at, so a
+Secret changed since is refused rather than overwritten; the confirmation
+says when an owner (an ExternalSecret, Helm, cert-manager) will put its own
+value back, and that pods reading it as env vars need a restart. Immutable
+Secrets and Helm's release records are never written. Helm's own release Secrets are listed without their contents,
 which the Helm tab already shows. ServiceAccounts shows each account's Azure
 workload identity (its client ID), image pull secrets and whether it mounts a
 token. ExternalSecrets lists External Secrets Operator's syncs with their
