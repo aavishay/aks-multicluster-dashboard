@@ -4433,8 +4433,22 @@ function renderDiffRows(ops: DiffOp[]): string {
     .join("");
 }
 
+/**
+ * The last confirmation diff rendered. The dialog is re-rendered by every
+ * background refresh while it is open, and its two sides do not change.
+ */
+let confirmDiffMemo: { before: string; after: string; html: string } | null = null;
+
 function renderConfirmDiff(before: string, after: string): string {
+  if (confirmDiffMemo?.before !== before || confirmDiffMemo.after !== after) {
+    confirmDiffMemo = { before, after, html: buildConfirmDiff(before, after) };
+  }
+  return confirmDiffMemo.html;
+}
+
+function buildConfirmDiff(before: string, after: string): string {
   const ops = diffLines(before, after);
+  if (!ops) return `<div class="mx-4 mb-3 rounded-md border border-gridline bg-surface-2 p-3 text-xs text-ink-secondary">${esc(diffTooLarge(before, after))}</div>`;
   const added = ops.filter((o) => o.kind === "add").length;
   const removed = ops.filter((o) => o.kind === "del").length;
   const rows = renderDiffRows(ops);
@@ -4936,6 +4950,16 @@ function secretChangeCaveats(sd: SecretDetailState): string[] {
   return out;
 }
 
+/**
+ * The Secret panel, if it still shows this Secret. A save can finish after
+ * its dialog was dismissed and another Secret opened, and must not then clear
+ * that panel's draft or revealed value of a key with the same name.
+ */
+function secretPanelOf(ctx: string, namespace: string, name: string): SecretDetailState | null {
+  const sd = state.secretDetail;
+  return sd && sd.ctx === ctx && sd.namespace === namespace && sd.name === name ? sd : null;
+}
+
 function reviewSecretKeyEdit() {
   const sd = state.secretDetail;
   const e = sd?.edit;
@@ -4975,9 +4999,12 @@ function reviewSecretKeyEdit() {
       const message = await api.setSecretKey(ctx, namespace, name, key, draft, base64, isNew, resourceVersion);
       // Leave the editor only once the change landed: a refused save keeps
       // the draft. A revealed copy of the old value is stale now.
-      if (state.secretDetail?.edit === e) state.secretDetail.edit = null;
-      state.secretDetail?.revealed.delete(key);
-      void reloadSecretDetail();
+      const panel = secretPanelOf(ctx, namespace, name);
+      if (panel) {
+        if (panel.edit === e) panel.edit = null;
+        panel.revealed.delete(key);
+        void reloadSecretDetail();
+      }
       return message;
     },
   );
@@ -5002,9 +5029,12 @@ function removeSecretKey(key: string) {
     },
     async () => {
       const message = await api.removeSecretKey(ctx, namespace, name, key, resourceVersion);
-      state.secretDetail?.revealed.delete(key);
-      if (state.secretDetail?.edit?.key === key) state.secretDetail.edit = null;
-      void reloadSecretDetail();
+      const panel = secretPanelOf(ctx, namespace, name);
+      if (panel) {
+        panel.revealed.delete(key);
+        if (panel.edit?.key === key && !panel.edit.isNew) panel.edit = null;
+        void reloadSecretDetail();
+      }
       return message;
     },
   );
@@ -10754,14 +10784,31 @@ function renderWorkloadEventsView(wd: WorkloadDetailState): string {
  * changed". O(n*m) in lines, which for pod templates (hundreds of lines) is a
  * table of a few hundred KB at worst — well within budget, and it avoids a
  * diffing dependency for what is a small, stable algorithm.
+ *
+ * The lines both sides start and end with are matched first, so the table
+ * covers only the region between — a one-line change in a long file is a
+ * one-cell table. Null when that region would still need more than
+ * `DIFF_MAX_CELLS`: a Secret value or a manifest can run to tens of thousands
+ * of lines, and their table would take gigabytes and hang the window.
  */
 type DiffOp = { kind: "same" | "add" | "del" | "gap"; text: string };
 
-function diffLines(before: string, after: string): DiffOp[] {
-  const a = before.length > 0 ? before.split("\n") : [];
-  const b = after.length > 0 ? after.split("\n") : [];
+/** About 16 MB of table: a 2,000-line region against another. */
+const DIFF_MAX_CELLS = 4_000_000;
+
+function diffLines(before: string, after: string): DiffOp[] | null {
+  const allA = before.length > 0 ? before.split("\n") : [];
+  const allB = after.length > 0 ? after.split("\n") : [];
+  let head = 0;
+  while (head < allA.length && head < allB.length && allA[head] === allB[head]) head++;
+  let tail = 0;
+  while (tail < allA.length - head && tail < allB.length - head && allA[allA.length - 1 - tail] === allB[allB.length - 1 - tail]) tail++;
+  const a = allA.slice(head, allA.length - tail);
+  const b = allB.slice(head, allB.length - tail);
   const n = a.length;
   const m = b.length;
+  if ((n + 1) * (m + 1) > DIFF_MAX_CELLS) return null;
+  const same = (lines: string[]): DiffOp[] => lines.map((text) => ({ kind: "same", text }));
 
   const lcs: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
   for (let i = n - 1; i >= 0; i--) {
@@ -10788,7 +10835,13 @@ function diffLines(before: string, after: string): DiffOp[] {
   }
   while (i < n) ops.push({ kind: "del", text: a[i++] });
   while (j < m) ops.push({ kind: "add", text: b[j++] });
-  return ops;
+  return [...same(allA.slice(0, head)), ...ops, ...same(allA.slice(allA.length - tail))];
+}
+
+/** Said in place of a diff `diffLines` declined: how big the two sides are. */
+function diffTooLarge(before: string, after: string): string {
+  const lines = (t: string) => (t.length > 0 ? t.split("\n").length : 0).toLocaleString();
+  return `Too large to compare line by line here: ${lines(before)} lines before, ${lines(after)} after.`;
 }
 
 /** Replaces long unchanged stretches with a marker, keeping `context` lines around each change. */
@@ -10835,6 +10888,7 @@ function renderRevisionDiff(wd: WorkloadDetailState, revisions: WorkloadRevision
   }
 
   const ops = diffLines(older.template_yaml, newer.template_yaml);
+  if (!ops) return `<div class="rounded-md border border-gridline bg-surface-2 p-3 text-xs text-ink-secondary">${esc(diffTooLarge(older.template_yaml, newer.template_yaml))}</div>`;
   const added = ops.filter((o) => o.kind === "add").length;
   const removed = ops.filter((o) => o.kind === "del").length;
   const scrollId = `workload-revision-diff:${wd.ctx}:${wd.kind}:${wd.namespace}:${wd.name}`;
@@ -11752,17 +11806,19 @@ function renderSecretKeyEditor(e: SecretKeyEdit): string {
     return `<div class="flex items-center justify-between gap-2"><span class="text-xs text-status-critical">${esc(e.error ?? "")}</span><button type="button" onclick="window.__app.cancelSecretKeyEdit()" class="${SECRET_ACTION_BUTTON}">Close</button></div>`;
   }
   // Recorded on input without a render: rebuilding the field on each
-  // keystroke would drop the caret.
+  // keystroke would drop the caret. A background refresh still rebuilds it:
+  // `data-filter-key` is the identity render restores focus and caret by,
+  // and `data-scroll-id` the textarea's scroll position.
   return `
     <div class="flex flex-col gap-2">
       ${
         e.isNew
-          ? `<input type="text" placeholder="Key name" value="${esc(e.key)}" data-secret-edit-key spellcheck="false" autocomplete="off"
+          ? `<input type="text" placeholder="Key name" value="${esc(e.key)}" data-secret-edit-key data-filter-key="secret-edit-key" spellcheck="false" autocomplete="off"
                oninput="window.__app.setSecretEditKey(this.value)"
                class="w-64 rounded border border-gridline bg-surface-1 px-2 py-1 font-mono text-xs text-ink-primary outline-none focus:border-series-blue" />`
           : ""
       }
-      <textarea data-secret-edit-value rows="${Math.min(16, Math.max(3, e.draft.split("\n").length + 1))}" spellcheck="false" autocomplete="off"
+      <textarea data-secret-edit-value data-filter-key="secret-edit-value" data-scroll-id="secret-edit-value" rows="${Math.min(16, Math.max(3, e.draft.split("\n").length + 1))}" spellcheck="false" autocomplete="off"
         placeholder="${e.base64 ? "The value, base64-encoded" : "The value"}"
         oninput="window.__app.setSecretEditDraft(this.value)"
         class="w-full select-text rounded border border-gridline bg-surface-1 p-2 font-mono text-xs text-ink-primary outline-none focus:border-series-blue">${esc(e.draft)}</textarea>
@@ -12650,8 +12706,8 @@ function renderGitOpsDiffView(gd: GitOpsDetailState): string {
 
   const live = gd.showServerDefaults ? resource.live_yaml_full : resource.live_yaml;
   const ops = diffLines(resource.desired_yaml, live);
-  const added = ops.filter((o) => o.kind === "add").length;
-  const removed = ops.filter((o) => o.kind === "del").length;
+  const added = ops?.filter((o) => o.kind === "add").length ?? 0;
+  const removed = ops?.filter((o) => o.kind === "del").length ?? 0;
   // Full identity, not just kind+name: the scroll offset is restored by this
   // key across re-renders, so two drifted resources sharing a kind and name in
   // different namespaces would otherwise inherit each other's position — and
@@ -12674,6 +12730,12 @@ function renderGitOpsDiffView(gd: GitOpsDetailState): string {
             : `${resource.suppressed_lines} default line${resource.suppressed_lines === 1 ? "" : "s"} hidden`
         }</button>`
       : "";
+
+  if (!ops) {
+    return frame(`
+      <div class="rounded-md border border-gridline bg-surface-2 p-3 text-xs text-ink-secondary">${esc(diffTooLarge(resource.desired_yaml, live))}</div>
+      ${defaultsToggle ? `<div class="shrink-0">${defaultsToggle}</div>` : ""}`);
+  }
 
   if (added === 0 && removed === 0) {
     return frame(`
