@@ -267,6 +267,15 @@ export const api = {
   /** The one call that returns a Secret value — a single key, on an explicit Reveal. */
   getSecretValue: (contextName: string, namespace: string, name: string, key: string) =>
     invoke<SecretValue>("get_secret_value", { contextName, namespace, name, key }),
+  /**
+   * Adds a key to a Secret (`add`), or gives one it has a new value: text, or
+   * base64 for a binary value. Held to `resourceVersion`, so a Secret changed
+   * since it was read is refused rather than overwritten. Write mode only.
+   */
+  setSecretKey: (contextName: string, namespace: string, name: string, key: string, value: string, base64: boolean, add: boolean, resourceVersion: string) =>
+    invoke<string>("set_secret_key", { contextName, namespace, name, key, value, base64, add, resourceVersion }),
+  removeSecretKey: (contextName: string, namespace: string, name: string, key: string, resourceVersion: string) =>
+    invoke<string>("remove_secret_key", { contextName, namespace, name, key, resourceVersion }),
   getNamespaces: (contextName: string) => invoke<NamespaceInfo[]>("get_namespaces", { contextName }),
   getServices: (contextName: string) => invoke<ServiceInfo[]>("get_services", { contextName }),
   getIngresses: (contextName: string) => invoke<IngressInfo[]>("get_ingresses", { contextName }),

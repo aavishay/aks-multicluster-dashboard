@@ -641,6 +641,28 @@ interface SecretDetailState {
    * while assigning the third does not create an entry at all.
    */
   revealed: Map<string, SecretReveal>;
+  /** A key being added or edited, in write mode. Its value is dropped with the panel, like a revealed one. */
+  edit: SecretKeyEdit | null;
+}
+
+/**
+ * A key being added or given a new value. `resourceVersion` is the Secret's
+ * version the editor read — the value's, for a key it has; the panel's, for
+ * a new one — and the save is held to it, so a Secret changed since is
+ * refused rather than overwritten.
+ */
+interface SecretKeyEdit {
+  /** The key; typed by the reader for a new one. */
+  key: string;
+  isNew: boolean;
+  /** The value as it was read, to show what the save changes; null for a new key or a binary value. */
+  original: string | null;
+  draft: string;
+  /** The draft is base64 — a binary value, which text cannot carry. */
+  base64: boolean;
+  resourceVersion: string;
+  status: "loading" | "ready" | "error";
+  error: string | null;
 }
 
 interface ExternalSecretDetailState {
@@ -4411,8 +4433,22 @@ function renderDiffRows(ops: DiffOp[]): string {
     .join("");
 }
 
+/**
+ * The last confirmation diff rendered. The dialog is re-rendered by every
+ * background refresh while it is open, and its two sides do not change.
+ */
+let confirmDiffMemo: { before: string; after: string; html: string } | null = null;
+
 function renderConfirmDiff(before: string, after: string): string {
+  if (confirmDiffMemo?.before !== before || confirmDiffMemo.after !== after) {
+    confirmDiffMemo = { before, after, html: buildConfirmDiff(before, after) };
+  }
+  return confirmDiffMemo.html;
+}
+
+function buildConfirmDiff(before: string, after: string): string {
   const ops = diffLines(before, after);
+  if (!ops) return `<div class="mx-4 mb-3 rounded-md border border-gridline bg-surface-2 p-3 text-xs text-ink-secondary">${esc(diffTooLarge(before, after))}</div>`;
   const added = ops.filter((o) => o.kind === "add").length;
   const removed = ops.filter((o) => o.kind === "del").length;
   const rows = renderDiffRows(ops);
@@ -4651,6 +4687,7 @@ function openSecretDetail(ctx: string, namespace: string, name: string, secretTy
     keySearch: "",
     keyCursor: null,
     revealed: new Map(),
+    edit: null,
   };
   render();
 
@@ -4787,6 +4824,220 @@ function hideSecretKey(key: string) {
   if (!state.secretDetail) return;
   state.secretDetail.revealed.delete(key);
   render();
+}
+
+/** Re-reads the panel's key list and version after a change, keeping its view and anything revealed. */
+async function reloadSecretDetail() {
+  const sd = state.secretDetail;
+  if (!sd) return;
+  const token = secretDetailToken;
+  try {
+    const detail = await api.getSecretDetail(sd.ctx, sd.namespace, sd.name);
+    if (token !== secretDetailToken || !state.secretDetail) return;
+    state.secretDetail.detail = detail;
+    state.secretDetail.detailError = null;
+  } catch (e) {
+    if (token !== secretDetailToken || !state.secretDetail) return;
+    state.secretDetail.detailError = String(e);
+  }
+  render();
+}
+
+/** Why this Secret's keys cannot be changed here, or null when they can. */
+function secretNotEditable(sd: SecretDetailState): string | null {
+  if (!sd.detail) return "Loading…";
+  if (sd.detail.overview.secret_type === "helm.sh/release.v1") return "A Helm release record: changing it would corrupt the release. Use helm.";
+  if (sd.detail.overview.immutable) return "Immutable: its keys can't be changed. Create a new Secret and point its consumers at it.";
+  const es = sd.detail.overview.external_secrets;
+  if (es.length) {
+    return `Written by ExternalSecret ${es.join(", ")}: its keys can't be changed here, since ESO puts the store's values back at its next refresh. Change the value in the store.`;
+  }
+  if (sd.detail.overview.external_secrets_error) {
+    return `Its keys can't be changed here: whether an ExternalSecret writes it couldn't be checked (${sd.detail.overview.external_secrets_error}).`;
+  }
+  return null;
+}
+
+/**
+ * Opens the editor on a key, filled with its value as it is now — fetched
+ * fresh, with the version it was read at, which the save is then held to.
+ */
+async function editSecretKey(key: string) {
+  const sd = state.secretDetail;
+  if (!sd || !state.writeEnabled || secretNotEditable(sd)) return;
+  const token = secretDetailToken;
+  const edit: SecretKeyEdit = { key, isNew: false, original: null, draft: "", base64: false, resourceVersion: "", status: "loading", error: null };
+  sd.edit = edit;
+  render();
+  try {
+    const value = await api.getSecretValue(sd.ctx, sd.namespace, sd.name, key);
+    if (token !== secretDetailToken || state.secretDetail?.edit !== edit) return;
+    edit.original = value.text;
+    edit.draft = value.text ?? value.base64 ?? "";
+    edit.base64 = value.text === null;
+    edit.resourceVersion = value.resource_version;
+    edit.status = "ready";
+  } catch (e) {
+    if (token !== secretDetailToken || state.secretDetail?.edit !== edit) return;
+    edit.status = "error";
+    edit.error = String(e);
+  }
+  render();
+  document.querySelector<HTMLTextAreaElement>("[data-secret-edit-value]")?.focus();
+}
+
+/** Opens the editor on a new key, held to the Secret's version as re-read now. */
+async function addSecretKey() {
+  const sd = state.secretDetail;
+  if (!sd || !state.writeEnabled || secretNotEditable(sd)) return;
+  sd.view = "keys";
+  const edit: SecretKeyEdit = { key: "", isNew: true, original: null, draft: "", base64: false, resourceVersion: "", status: "loading", error: null };
+  sd.edit = edit;
+  render();
+  await reloadSecretDetail();
+  if (state.secretDetail?.edit !== edit) return;
+  if (state.secretDetail.detailError || !state.secretDetail.detail) {
+    edit.status = "error";
+    edit.error = state.secretDetail.detailError ?? "The Secret could not be read.";
+  } else {
+    edit.resourceVersion = state.secretDetail.detail.resource_version;
+    edit.status = "ready";
+  }
+  render();
+  document.querySelector<HTMLInputElement>("[data-secret-edit-key]")?.focus();
+}
+
+/** Keystrokes are recorded without a render, which would rebuild the field and drop the caret. */
+function setSecretEditKey(key: string) {
+  if (state.secretDetail?.edit) state.secretDetail.edit.key = key;
+}
+
+function setSecretEditDraft(text: string) {
+  if (state.secretDetail?.edit) state.secretDetail.edit.draft = text;
+}
+
+function setSecretEditBase64(on: boolean) {
+  if (state.secretDetail?.edit) state.secretDetail.edit.base64 = on;
+}
+
+function cancelSecretKeyEdit() {
+  if (!state.secretDetail) return;
+  state.secretDetail.edit = null;
+  render();
+}
+
+/** UTF-8 bytes of a text value, or the decoded size of a base64 one. */
+function secretDraftBytes(e: SecretKeyEdit): number {
+  if (!e.base64) return new TextEncoder().encode(e.draft).length;
+  const compact = e.draft.replace(/\s/g, "");
+  return Math.max(0, Math.floor((compact.length * 3) / 4) - (compact.endsWith("==") ? 2 : compact.endsWith("=") ? 1 : 0));
+}
+
+/**
+ * What a change to this Secret will not reach, or will not keep: the writers
+ * that put their own value back, and the pods that read it only at start.
+ */
+function secretChangeCaveats(sd: SecretDetailState): string[] {
+  const o = sd.detail?.overview;
+  const out: string[] = [];
+  for (const owner of o?.owners ?? []) {
+    out.push(`It is owned by ${owner.kind} ${owner.name}, which writes it: the change will be overwritten at its next sync. Change it at the source.`);
+  }
+  if (o?.helm_release) out.push(`Helm release ${o.helm_release} manages it: its next upgrade puts the chart's value back.`);
+  if (o?.cert_manager_certificate) out.push(`cert-manager Certificate ${o.cert_manager_certificate} writes it: its next renewal overwrites the change.`);
+  if (o?.managed_by && !o.helm_release) out.push(`It is labelled app.kubernetes.io/managed-by: ${o.managed_by}, which may write it back.`);
+  out.push("Pods that read it as env vars, or through a subPath mount, keep the old value until they restart; a mounted volume picks up the change within about a minute.");
+  return out;
+}
+
+/**
+ * The Secret panel, if it still shows this Secret. A save can finish after
+ * its dialog was dismissed and another Secret opened, and must not then clear
+ * that panel's draft or revealed value of a key with the same name.
+ */
+function secretPanelOf(ctx: string, namespace: string, name: string): SecretDetailState | null {
+  const sd = state.secretDetail;
+  return sd && sd.ctx === ctx && sd.namespace === namespace && sd.name === name ? sd : null;
+}
+
+function reviewSecretKeyEdit() {
+  const sd = state.secretDetail;
+  const e = sd?.edit;
+  if (!sd || !e || e.status !== "ready") return;
+  const key = e.key.trim();
+  if (!/^[-._a-zA-Z0-9]+$/.test(key) || key === "." || key === ".." || key.length > 253) {
+    showCopyToast("A key is letters, digits, '-', '_' and '.' — at most 253 characters");
+    return;
+  }
+  if (e.isNew && sd.detail?.keys.some((k) => k.name === key)) {
+    showCopyToast(`This Secret already has a key ${key} — edit that one instead`);
+    return;
+  }
+  if (!e.isNew && !e.base64 && e.original === e.draft) {
+    showCopyToast("No changes to save");
+    return;
+  }
+  const where = `${sd.namespace}/${sd.name}`;
+  const bytes = secretDraftBytes(e);
+  const { ctx, namespace, name } = sd;
+  const { draft, base64, isNew, resourceVersion } = e;
+  askConfirm(
+    {
+      title: `${isNew ? "Add" : "Change"} key ${key}?`,
+      body: [
+        `${isNew ? "Adds" : "Sets"} key ${key} of Secret ${where} on ${ctx} to ${base64 ? "a binary value" : "a value"} of ${formatBytes(bytes)}. Only this key is written.`,
+        "If the Secret changed in the cluster since it was read here, the save is refused rather than overwriting it.",
+        ...secretChangeCaveats(sd),
+      ].join("\n\n"),
+      confirmLabel: isNew ? "Add" : "Save",
+      // A multi-line text value's change — a config file, a certificate —
+      // which the editor already shows. A one-line value (a password) gets
+      // none: its diff would only put the old and new values on screen again.
+      diff: !isNew && !base64 && e.original !== null && (e.original.includes("\n") || draft.includes("\n")) ? { before: e.original, after: draft } : undefined,
+    },
+    async () => {
+      const message = await api.setSecretKey(ctx, namespace, name, key, draft, base64, isNew, resourceVersion);
+      // Leave the editor only once the change landed: a refused save keeps
+      // the draft. A revealed copy of the old value is stale now.
+      const panel = secretPanelOf(ctx, namespace, name);
+      if (panel) {
+        if (panel.edit === e) panel.edit = null;
+        panel.revealed.delete(key);
+        void reloadSecretDetail();
+      }
+      return message;
+    },
+  );
+}
+
+function removeSecretKey(key: string) {
+  const sd = state.secretDetail;
+  if (!sd?.detail || !state.writeEnabled || secretNotEditable(sd)) return;
+  const { ctx, namespace, name } = sd;
+  const resourceVersion = sd.detail.resource_version;
+  askConfirm(
+    {
+      title: `Remove key ${key}?`,
+      body: [
+        `Removes key ${key} from Secret ${namespace}/${name} on ${ctx}. There is no undo: reveal and copy it first if you may need it back.`,
+        "A pod that asks for it as a required env var then fails to start (CreateContainerConfigError), and one that mounts it by name fails to mount.",
+        "If the Secret changed in the cluster since this panel read it, the removal is refused.",
+        ...secretChangeCaveats(sd).slice(0, -1),
+      ].join("\n\n"),
+      confirmLabel: "Remove",
+      danger: true,
+    },
+    async () => {
+      const message = await api.removeSecretKey(ctx, namespace, name, key, resourceVersion);
+      const panel = secretPanelOf(ctx, namespace, name);
+      if (panel) {
+        panel.revealed.delete(key);
+        if (panel.edit?.key === key && !panel.edit.isNew) panel.edit = null;
+        void reloadSecretDetail();
+      }
+      return message;
+    },
+  );
 }
 
 /** Plain text on purpose: the rich-text copy path would put the value into an HTML flavour too. */
@@ -5949,6 +6200,14 @@ function setMetricsRange(minutes: number) {
   revealSecretKey,
   hideSecretKey,
   copySecretKey,
+  editSecretKey,
+  addSecretKey,
+  setSecretEditKey,
+  setSecretEditDraft,
+  setSecretEditBase64,
+  cancelSecretKeyEdit,
+  reviewSecretKeyEdit,
+  removeSecretKey,
   openExternalSecretDetail,
   openResourceDetail,
   showPodContainerLogs,
@@ -10525,14 +10784,31 @@ function renderWorkloadEventsView(wd: WorkloadDetailState): string {
  * changed". O(n*m) in lines, which for pod templates (hundreds of lines) is a
  * table of a few hundred KB at worst — well within budget, and it avoids a
  * diffing dependency for what is a small, stable algorithm.
+ *
+ * The lines both sides start and end with are matched first, so the table
+ * covers only the region between — a one-line change in a long file is a
+ * one-cell table. Null when that region would still need more than
+ * `DIFF_MAX_CELLS`: a Secret value or a manifest can run to tens of thousands
+ * of lines, and their table would take gigabytes and hang the window.
  */
 type DiffOp = { kind: "same" | "add" | "del" | "gap"; text: string };
 
-function diffLines(before: string, after: string): DiffOp[] {
-  const a = before.length > 0 ? before.split("\n") : [];
-  const b = after.length > 0 ? after.split("\n") : [];
+/** About 16 MB of table: a 2,000-line region against another. */
+const DIFF_MAX_CELLS = 4_000_000;
+
+function diffLines(before: string, after: string): DiffOp[] | null {
+  const allA = before.length > 0 ? before.split("\n") : [];
+  const allB = after.length > 0 ? after.split("\n") : [];
+  let head = 0;
+  while (head < allA.length && head < allB.length && allA[head] === allB[head]) head++;
+  let tail = 0;
+  while (tail < allA.length - head && tail < allB.length - head && allA[allA.length - 1 - tail] === allB[allB.length - 1 - tail]) tail++;
+  const a = allA.slice(head, allA.length - tail);
+  const b = allB.slice(head, allB.length - tail);
   const n = a.length;
   const m = b.length;
+  if ((n + 1) * (m + 1) > DIFF_MAX_CELLS) return null;
+  const same = (lines: string[]): DiffOp[] => lines.map((text) => ({ kind: "same", text }));
 
   const lcs: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
   for (let i = n - 1; i >= 0; i--) {
@@ -10559,7 +10835,13 @@ function diffLines(before: string, after: string): DiffOp[] {
   }
   while (i < n) ops.push({ kind: "del", text: a[i++] });
   while (j < m) ops.push({ kind: "add", text: b[j++] });
-  return ops;
+  return [...same(allA.slice(0, head)), ...ops, ...same(allA.slice(allA.length - tail))];
+}
+
+/** Said in place of a diff `diffLines` declined: how big the two sides are. */
+function diffTooLarge(before: string, after: string): string {
+  const lines = (t: string) => (t.length > 0 ? t.split("\n").length : 0).toLocaleString();
+  return `Too large to compare line by line here: ${lines(before)} lines before, ${lines(after)} after.`;
 }
 
 /** Replaces long unchanged stretches with a marker, keeping `context` lines around each change. */
@@ -10606,6 +10888,7 @@ function renderRevisionDiff(wd: WorkloadDetailState, revisions: WorkloadRevision
   }
 
   const ops = diffLines(older.template_yaml, newer.template_yaml);
+  if (!ops) return `<div class="rounded-md border border-gridline bg-surface-2 p-3 text-xs text-ink-secondary">${esc(diffTooLarge(older.template_yaml, newer.template_yaml))}</div>`;
   const added = ops.filter((o) => o.kind === "add").length;
   const removed = ops.filter((o) => o.kind === "del").length;
   const scrollId = `workload-revision-diff:${wd.ctx}:${wd.kind}:${wd.namespace}:${wd.name}`;
@@ -11516,10 +11799,71 @@ const SECRET_REVEAL_DISPLAY_CHARS = 20_000;
 const SECRET_ACTION_BUTTON =
   "rounded border border-gridline px-2 py-1 text-xs text-ink-secondary hover:bg-surface-3 hover:text-ink-primary";
 
+/** The editor for a key being added or changed: its value as text or base64, and Save / Cancel. */
+function renderSecretKeyEditor(e: SecretKeyEdit): string {
+  if (e.status === "loading") return `<span class="text-xs text-ink-muted">Reading the current value…</span>`;
+  if (e.status === "error") {
+    return `<div class="flex items-center justify-between gap-2"><span class="text-xs text-status-critical">${esc(e.error ?? "")}</span><button type="button" onclick="window.__app.cancelSecretKeyEdit()" class="${SECRET_ACTION_BUTTON}">Close</button></div>`;
+  }
+  // Recorded on input without a render: rebuilding the field on each
+  // keystroke would drop the caret. A background refresh still rebuilds it:
+  // `data-filter-key` is the identity render restores focus and caret by,
+  // and `data-scroll-id` the textarea's scroll position.
+  return `
+    <div class="flex flex-col gap-2">
+      ${
+        e.isNew
+          ? `<input type="text" placeholder="Key name" value="${esc(e.key)}" data-secret-edit-key data-filter-key="secret-edit-key" spellcheck="false" autocomplete="off"
+               oninput="window.__app.setSecretEditKey(this.value)"
+               class="w-64 rounded border border-gridline bg-surface-1 px-2 py-1 font-mono text-xs text-ink-primary outline-none focus:border-series-blue" />`
+          : ""
+      }
+      <textarea data-secret-edit-value data-filter-key="secret-edit-value" data-scroll-id="secret-edit-value" rows="${Math.min(16, Math.max(3, e.draft.split("\n").length + 1))}" spellcheck="false" autocomplete="off"
+        placeholder="${e.base64 ? "The value, base64-encoded" : "The value"}"
+        oninput="window.__app.setSecretEditDraft(this.value)"
+        class="w-full select-text rounded border border-gridline bg-surface-1 p-2 font-mono text-xs text-ink-primary outline-none focus:border-series-blue">${esc(e.draft)}</textarea>
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <label class="flex items-center gap-1.5 text-xs text-ink-secondary" title="For a binary value, which text cannot carry: the field holds its base64 and the Secret gets the decoded bytes">
+          <input type="checkbox" ${e.base64 ? "checked" : ""} onchange="window.__app.setSecretEditBase64(this.checked)" />
+          Value is base64 (binary)
+        </label>
+        <div class="flex items-center gap-2">
+          <button type="button" onclick="window.__app.cancelSecretKeyEdit()" class="${SECRET_ACTION_BUTTON}">Cancel</button>
+          ${writeActionButton(e.isNew ? "Add…" : "Save…", "Review the change before it is written", "window.__app.reviewSecretKeyEdit()")}
+        </div>
+      </div>
+    </div>`;
+}
+
+function externalSecretLink(sd: SecretDetailState, name: string): string {
+  return `<button type="button" onclick="window.__app.openExternalSecretDetail(${jsArg(sd.ctx)},${jsArg(sd.namespace)},${jsArg(name)})" class="text-series-blue hover:underline">${esc(name)}</button>`;
+}
+
 function renderSecretKeysView(sd: SecretDetailState): string {
   if (sd.detailError) return `<div class="text-sm text-status-critical">${esc(sd.detailError)}</div>`;
   if (!sd.detail) return `<div class="text-sm text-ink-muted">Loading…</div>`;
-  if (sd.detail.keys.length === 0) return `<div class="text-sm text-ink-muted">This Secret has no keys.</div>`;
+
+  const notEditable = secretNotEditable(sd);
+  // Linked here, where the missing Edit buttons would otherwise go unexplained.
+  const writers = sd.detail.overview.immutable || sd.detail.overview.secret_type === "helm.sh/release.v1" ? [] : sd.detail.overview.external_secrets;
+  const edit = sd.edit;
+  const newCard = edit?.isNew
+    ? `<div class="rounded-md border border-series-blue bg-surface-2 p-3"><div class="mb-2 text-xs font-medium text-ink-primary">New key</div>${renderSecretKeyEditor(edit)}</div>`
+    : "";
+  const addButton = notEditable || edit ? "" : writeActionButton("Add key", "Add a key to this Secret", "window.__app.addSecretKey()");
+  if (sd.detail.keys.length === 0) {
+    return `
+      <div class="flex flex-col gap-2">
+        <div class="flex items-center justify-between gap-2"><div class="text-sm text-ink-muted">This Secret has no keys.${
+          writers.length
+            ? ` <span class="text-xs">Written by ExternalSecret ${writers.map((w) => externalSecretLink(sd, w)).join(", ")}: change it in the store.</span>`
+            : notEditable && notEditable !== "Loading…"
+              ? ` <span class="text-xs">${esc(notEditable)}</span>`
+              : ""
+        }</div>${addButton}</div>
+        ${newCard}
+      </div>`;
+  }
 
   const query = sd.keySearch.trim().toLowerCase();
   const shown = query ? sd.detail.keys.filter((k) => k.name.toLowerCase().includes(query)) : sd.detail.keys;
@@ -11530,7 +11874,15 @@ function renderSecretKeysView(sd: SecretDetailState): string {
     const arg = jsArg(k.name);
     let value: string;
     let actions: string;
-    if (!r) {
+    const editing = edit && !edit.isNew && edit.key === k.name;
+    // Offered only for a Secret whose keys can change, and inert until write mode is on.
+    const writeActions = notEditable || edit
+      ? ""
+      : `${writeActionButton("Edit", "Change this key's value", `window.__app.editSecretKey(${arg})`)}${writeActionButton("Remove", "Remove this key from the Secret", `window.__app.removeSecretKey(${arg})`, true)}`;
+    if (editing) {
+      value = renderSecretKeyEditor(edit);
+      actions = "";
+    } else if (!r) {
       value = `<span class="select-none tracking-widest text-ink-muted">••••••••</span>`;
       actions = `<button type="button" title="Show this value — it will be visible on screen" onclick="window.__app.revealSecretKey(${arg})" class="${SECRET_ACTION_BUTTON}">Reveal</button>`;
     } else if (r.status === "loading") {
@@ -11556,13 +11908,13 @@ function renderSecretKeysView(sd: SecretDetailState): string {
     }
     const focused = sd.keyCursor === k.name;
     return `
-      <div ${focused ? "data-secret-key-focused" : ""} class="rounded-md border ${focused ? "border-series-blue" : "border-gridline"} bg-surface-2 p-3">
+      <div ${focused ? "data-secret-key-focused" : ""} class="rounded-md border ${focused || editing ? "border-series-blue" : "border-gridline"} bg-surface-2 p-3">
         <div class="flex items-center justify-between gap-2">
           <div class="min-w-0">
             <span class="break-all font-mono text-xs text-ink-primary">${highlightSearchMatches(esc(k.name), query, -1)}</span>
             <span class="ml-2 text-xs text-ink-muted">${formatBytes(k.bytes)}</span>
           </div>
-          <div class="flex shrink-0 items-center gap-2">${actions}</div>
+          <div class="flex shrink-0 items-center gap-2">${actions}${writeActions}</div>
         </div>
         <div class="mt-2">${value}</div>
       </div>`;
@@ -11588,9 +11940,16 @@ function renderSecretKeysView(sd: SecretDetailState): string {
   return `
     <div class="flex flex-col gap-2">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="min-w-0 text-xs text-ink-muted">Values stay hidden until you reveal one, and are fetched only then. Closing this panel forgets every revealed value. ↑ ↓ pick a key, Enter reveals or hides it.</div>
-        ${search}
+        <div class="min-w-0 text-xs text-ink-muted">Values stay hidden until you reveal one, and are fetched only then. Closing this panel forgets every revealed value. ↑ ↓ pick a key, Enter reveals or hides it.${
+          writers.length
+            ? ` Written by ExternalSecret ${writers.map((w) => externalSecretLink(sd, w)).join(", ")}: its keys can't be changed here, since ESO puts the store's values back at its next refresh. Change the value in the store.`
+            : notEditable && notEditable !== "Loading…"
+              ? ` ${esc(notEditable)}`
+              : " In write mode, Edit changes one key at a time."
+        }</div>
+        <div class="flex items-center gap-2">${addButton}${search}</div>
       </div>
+      ${newCard}
       ${shown.length ? cards.join("") : `<div class="text-sm text-ink-muted">No keys match “${esc(sd.keySearch.trim())}”.</div>`}
     </div>`;
 }
@@ -11670,6 +12029,10 @@ function renderSecretOverviewView(sd: SecretDetailState): string {
   const helmRow = o.helm_release ? state.helm.get(ctx)?.find((r) => r.namespace === (o.helm_namespace || namespace) && r.name === o.helm_release) : undefined;
   const writers = [
     ...o.owners.map((w) => overviewRow(w.kind, `${ownerLink(w.kind, w.name)} <span class="text-xs text-ink-muted">owns it</span>`)),
+    // Merge and Orphan: ESO writes it without owning it.
+    ...o.external_secrets
+      .filter((n) => !o.owners.some((w) => w.kind === "ExternalSecret" && w.name === n))
+      .map((n) => overviewRow("ExternalSecret", `${ownerLink("ExternalSecret", n)} <span class="text-xs text-ink-muted">writes it</span>`)),
     ...(o.helm_release
       ? [
           overviewRow(
@@ -11773,7 +12136,8 @@ function renderSecretDetailPanel(): string {
           readOnly: true,
         });
 
-  // No write-mode toggle in the header: nothing in this panel writes.
+  // The write-mode toggle, as in every panel that can change the cluster:
+  // the Keys view changes one key at a time.
   return `
     <div class="fixed inset-0 z-40 flex justify-end bg-black/40" onclick="window.__app.closeSecretDetail()">
       ${slideOverShell()}
@@ -11783,6 +12147,7 @@ function renderSecretDetailPanel(): string {
             <div class="truncate text-xs text-ink-muted">Secret · ${esc(sd.secretType)} · ${esc(sd.namespace)} · ${esc(sd.ctx)}</div>
           </div>
           <div class="flex shrink-0 items-center gap-2">
+            ${writeModeToggle(true)}
             ${claudeDiagnoseButton(`window.__app.diagnoseConfig(${jsArg(sd.ctx)},'Secret',${jsArg(sd.namespace)},${jsArg(sd.name)})`, "secret")}
             <button type="button" onclick="window.__app.closeSecretDetail()" class="rounded-md p-1 text-ink-secondary hover:bg-surface-2 hover:text-ink-primary" title="Close">✕</button>
           </div>
@@ -12341,8 +12706,8 @@ function renderGitOpsDiffView(gd: GitOpsDetailState): string {
 
   const live = gd.showServerDefaults ? resource.live_yaml_full : resource.live_yaml;
   const ops = diffLines(resource.desired_yaml, live);
-  const added = ops.filter((o) => o.kind === "add").length;
-  const removed = ops.filter((o) => o.kind === "del").length;
+  const added = ops?.filter((o) => o.kind === "add").length ?? 0;
+  const removed = ops?.filter((o) => o.kind === "del").length ?? 0;
   // Full identity, not just kind+name: the scroll offset is restored by this
   // key across re-renders, so two drifted resources sharing a kind and name in
   // different namespaces would otherwise inherit each other's position — and
@@ -12365,6 +12730,12 @@ function renderGitOpsDiffView(gd: GitOpsDetailState): string {
             : `${resource.suppressed_lines} default line${resource.suppressed_lines === 1 ? "" : "s"} hidden`
         }</button>`
       : "";
+
+  if (!ops) {
+    return frame(`
+      <div class="rounded-md border border-gridline bg-surface-2 p-3 text-xs text-ink-secondary">${esc(diffTooLarge(resource.desired_yaml, live))}</div>
+      ${defaultsToggle ? `<div class="shrink-0">${defaultsToggle}</div>` : ""}`);
+  }
 
   if (added === 0 && removed === 0) {
     return frame(`
@@ -17002,6 +17373,7 @@ document.addEventListener("keydown", (e) => {
     // Before the panel closers below: an open editor holds unsaved text, and
     // Escape reaching past it would close the panel and take the draft with it.
     else if (state.yamlEdit) cancelYamlEdit();
+    else if (state.secretDetail?.edit) cancelSecretKeyEdit();
     else if (state.clusterPalette) closeClusterPalette();
     // A query is cleared first, then the switcher closes. Trimmed, as
     // everywhere else in the switcher: a query of spaces matches as empty and

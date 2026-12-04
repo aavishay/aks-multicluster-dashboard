@@ -101,6 +101,43 @@ async fn list_external_secrets(client: &Client) -> Result<Option<Vec<ExternalSec
     Ok(None)
 }
 
+/// The ExternalSecrets in `namespace` whose target is the Secret `secret`,
+/// by name. Empty when ESO is not installed.
+pub(crate) async fn external_secrets_targeting(client: &Client, namespace: &str, secret: &str) -> Result<Vec<String>, String> {
+    for version in VERSIONS {
+        let api: Api<DynamicObject> = Api::namespaced_with(client.clone(), namespace, &resource(version));
+        match api.list(&ListParams::default()).await {
+            Ok(list) => return Ok(targeting(&list.items, secret)),
+            Err(kube::Error::Api(resp)) if resp.code == 404 => continue,
+            Err(e) => return Err(format!("Failed to list ExternalSecrets in {namespace}: {e}")),
+        }
+    }
+    Ok(Vec::new())
+}
+
+fn targeting(items: &[DynamicObject], secret: &str) -> Vec<String> {
+    items.iter().map(to_info).filter(|i| i.target_name == secret).map(|i| i.name).collect()
+}
+
+/// The ExternalSecrets that write a Secret, sorted: those that own it
+/// (creationPolicy Owner, ESO's default), and those of `targeting` — the ones
+/// that name it as their target, which also covers Merge and Orphan, where
+/// ESO writes the Secret without owning it. ESO puts its store's values back
+/// over any other change at the next refresh.
+pub(crate) fn external_secrets_writing(secret: &k8s_openapi::api::core::v1::Secret, targeting: &[String]) -> Vec<String> {
+    let owners = secret
+        .metadata
+        .owner_references
+        .iter()
+        .flatten()
+        .filter(|o| o.kind == "ExternalSecret" && o.api_version.split('/').next() == Some(GROUP))
+        .map(|o| o.name.clone());
+    let mut names: Vec<String> = owners.chain(targeting.iter().cloned()).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 pub async fn get_external_secrets(context_name: &str) -> Result<ExternalSecretsResult, String> {
     let client = client_for_context(context_name).await?;
     Ok(match list_external_secrets(&client).await? {
@@ -857,6 +894,19 @@ mod tests {
         // No status yet: not ready, and no reason to claim — not an error.
         assert!(!i.ready);
         assert_eq!((i.reason.as_str(), i.message.as_str(), i.last_refresh.clone()), ("", "", None));
+    }
+
+    #[test]
+    fn an_external_secret_targets_the_secret_it_names_or_its_own_name() {
+        let bare = obj(json!({
+            "apiVersion": "external-secrets.io/v1beta1", "kind": "ExternalSecret",
+            "metadata": { "name": "bare", "namespace": "amlv-service" },
+            "spec": { "secretStoreRef": { "name": "vault" } }
+        }));
+        let items = [synced(), bare];
+        assert_eq!(targeting(&items, "amlv-env"), vec!["amlv-service-secret"]);
+        assert_eq!(targeting(&items, "bare"), vec!["bare"], "target.name defaults to its own name");
+        assert!(targeting(&items, "amlv-service-secret").is_empty(), "its own name, when it names another target, is not one");
     }
 
     #[test]

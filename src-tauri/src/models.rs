@@ -699,6 +699,8 @@ pub struct SecretDetail {
     pub manifest: ObjectManifest,
     /// What the panel's Overview shows — about the Secret, never its values.
     pub overview: SecretOverview,
+    /// The version read, which a key's edit is held to.
+    pub resource_version: String,
 }
 
 /// The certificates in one key, read in Rust; only their public metadata
@@ -741,6 +743,13 @@ pub struct SecretOverview {
     pub cert_manager_issuer_kind: String,
     /// `kubernetes.io/service-account.name`, for a service-account token.
     pub service_account: String,
+    /// The ExternalSecrets that write it: those that own it and, in the
+    /// detail panel, any in its namespace that name it as their target. Its
+    /// keys can't be changed here while one does.
+    pub external_secrets: Vec<String>,
+    /// Why the ExternalSecrets in its namespace could not be listed. Its keys
+    /// can't be changed here then either: whether one writes it is unknown.
+    pub external_secrets_error: Option<String>,
     /// Each key holding PEM certificates.
     pub certificates: Vec<SecretCertificates>,
     /// The registry hosts a pull secret holds credentials for — hosts only.
@@ -756,6 +765,9 @@ pub struct SecretValue {
     /// Otherwise the raw bytes as base64 (a keystore, say), so a binary value
     /// can still be copied without being mangled into text.
     pub base64: Option<String>,
+    /// The Secret's version this value was read at: an edit of it is held to
+    /// that version, so a change made since is refused, not overwritten.
+    pub resource_version: String,
 }
 
 #[derive(Serialize, Clone, Debug)]

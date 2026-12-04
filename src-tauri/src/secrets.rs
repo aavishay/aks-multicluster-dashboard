@@ -3,6 +3,8 @@
 //! Values stay out of the webview until someone asks for one. The list and the
 //! detail panel carry key names and decoded sizes only, the YAML is redacted
 //! before it is serialised, and `get_secret_value` returns exactly one key.
+//! A value is written the same way, one key at a time, by
+//! `mutate::set_secret_key`.
 //!
 //! The list does fetch full objects from the API server — Kubernetes will not
 //! return a Secret's key names without its data — but the values are dropped
@@ -147,9 +149,24 @@ async fn get_secret(context_name: &str, namespace: &str, name: &str) -> Result<S
     api.get(name).await.map_err(|e| format!("Failed to get Secret '{name}': {e}"))
 }
 
+/// The Secret, and the ExternalSecrets in its namespace that write it — so the
+/// panel can say its keys can't be changed here before anyone tries.
 pub async fn get_secret_detail(context_name: &str, namespace: &str, name: &str) -> Result<SecretDetail, String> {
-    let secret = get_secret(context_name, namespace, name).await?;
-    Ok(SecretDetail { keys: keys_of(&secret), manifest: redacted_manifest(&secret)?, overview: overview_of(&secret) })
+    let client = client_for_context(context_name).await?;
+    let api: Api<Secret> = Api::namespaced(client.clone(), namespace);
+    let (secret, targeting) = tokio::join!(api.get(name), crate::external_secrets::external_secrets_targeting(&client, namespace, name));
+    let secret = secret.map_err(|e| format!("Failed to get Secret '{name}': {e}"))?;
+    let mut overview = overview_of(&secret);
+    match targeting {
+        Ok(names) => overview.external_secrets = crate::external_secrets::external_secrets_writing(&secret, &names),
+        Err(e) => overview.external_secrets_error = Some(e),
+    }
+    Ok(SecretDetail {
+        keys: keys_of(&secret),
+        manifest: redacted_manifest(&secret)?,
+        overview,
+        resource_version: secret.metadata.resource_version.clone().unwrap_or_default(),
+    })
 }
 
 /// The end-entity certificate in a bundle, wherever it sits: one that is not
@@ -228,18 +245,23 @@ pub(crate) fn overview_of(s: &Secret) -> SecretOverview {
         cert_manager_issuer: annotation("cert-manager.io/issuer-name"),
         cert_manager_issuer_kind: annotation("cert-manager.io/issuer-kind"),
         service_account: annotation("kubernetes.io/service-account.name"),
+        // Its owners only: the ones that name it as their target take a list,
+        // which `get_secret_detail` adds.
+        external_secrets: crate::external_secrets::external_secrets_writing(s, &[]),
+        external_secrets_error: None,
         certificates,
         registries,
     }
 }
 
-fn value_of(raw: &[u8]) -> SecretValue {
+fn value_of(raw: &[u8], resource_version: String) -> SecretValue {
     match std::str::from_utf8(raw) {
-        Ok(text) => SecretValue { bytes: raw.len(), text: Some(text.to_string()), base64: None },
+        Ok(text) => SecretValue { bytes: raw.len(), text: Some(text.to_string()), base64: None, resource_version },
         Err(_) => SecretValue {
             bytes: raw.len(),
             text: None,
             base64: Some(base64::engine::general_purpose::STANDARD.encode(raw)),
+            resource_version,
         },
     }
 }
@@ -255,7 +277,7 @@ pub async fn get_secret_value(context_name: &str, namespace: &str, name: &str, k
         .as_ref()
         .and_then(|d| d.get(key))
         .ok_or_else(|| format!("Secret '{name}' no longer has a key '{key}' — it may have changed since the panel opened."))?;
-    Ok(value_of(&raw.0))
+    Ok(value_of(&raw.0, secret.metadata.resource_version.clone().unwrap_or_default()))
 }
 
 #[cfg(test)]
@@ -362,11 +384,14 @@ mod tests {
 
     #[test]
     fn a_revealed_value_is_text_when_it_can_be_and_base64_when_it_cannot() {
-        assert_eq!(value_of(PASSWORD.as_bytes()), SecretValue { bytes: PASSWORD.len(), text: Some(PASSWORD.into()), base64: None });
+        assert_eq!(
+            value_of(PASSWORD.as_bytes(), "7".into()),
+            SecretValue { bytes: PASSWORD.len(), text: Some(PASSWORD.into()), base64: None, resource_version: "7".into() }
+        );
         let binary = [0xff, 0xfe, 0x00, 0x10];
         assert_eq!(
-            value_of(&binary),
-            SecretValue { bytes: 4, text: None, base64: Some(base64::engine::general_purpose::STANDARD.encode(binary)) }
+            value_of(&binary, "7".into()),
+            SecretValue { bytes: 4, text: None, base64: Some(base64::engine::general_purpose::STANDARD.encode(binary)), resource_version: "7".into() }
         );
     }
 
@@ -425,6 +450,7 @@ mod tests {
         let o = overview_of(&s);
         assert_eq!(o.registries, vec!["ghcr.io", "myacr.azurecr.io"]);
         assert_eq!(o.owners, vec![SecretOwner { kind: "ExternalSecret".into(), name: "acr".into() }]);
+        assert_eq!(o.external_secrets, vec!["acr"], "an ExternalSecret that owns it writes it");
         let json = serde_json::to_string(&o).unwrap();
         assert!(!json.contains(PASSWORD) && !json.contains(TOKEN), "a value leaked: {json}");
     }
