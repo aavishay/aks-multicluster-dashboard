@@ -36,11 +36,6 @@ const POD_LOG_SECONDS: i64 = 900;
 const POD_LOG_LINES: i64 = 2000;
 const POD_LOGS_READ: usize = 2;
 
-/// How much of the manifest to keep. Every field the diagnosis needs is
-/// summarised per webhook above it; a configuration of two dozen webhooks
-/// (Kyverno's, say) runs to a thousand lines that only repeat that.
-const MANIFEST_MAX_LINES: usize = 300;
-
 /// Every configuration of both kinds, each webhook parsed as a mutating one.
 async fn list_configs(client: &kube::Client) -> Result<Vec<(String, ObjectMeta, Vec<MutatingWebhook>)>, String> {
     let (mutating_api, validating_api, all) = (Api::<MutatingWebhookConfiguration>::all(client.clone()), Api::<ValidatingWebhookConfiguration>::all(client.clone()), ListParams::default());
@@ -262,6 +257,8 @@ pub struct WebhookDiagnostics {
     /// Warning events anywhere whose message names one of its webhooks:
     /// what it rejected, and what the API server could not call it for.
     pub rejections: Result<Vec<EventInfo>, String>,
+    /// Whole, with each caBundle summarised; cut to length only once
+    /// redacted.
     pub manifest: String,
 }
 
@@ -363,12 +360,7 @@ fn manifest_without_ca(mut obj: DynamicObject) -> Result<String, String> {
             }
         }
     }
-    let yaml = k8s::object_manifest(obj)?.yaml_without_managed_fields;
-    let lines: Vec<&str> = yaml.lines().collect();
-    if lines.len() <= MANIFEST_MAX_LINES {
-        return Ok(yaml);
-    }
-    Ok(format!("{}\n# … {} more lines, each webhook summarised above", lines[..MANIFEST_MAX_LINES].join("\n"), lines.len() - MANIFEST_MAX_LINES))
+    Ok(k8s::object_manifest(obj)?.yaml_without_managed_fields)
 }
 
 pub async fn get_webhook_diagnostics(context_name: &str, kind: &str, name: &str) -> Result<WebhookDiagnostics, String> {

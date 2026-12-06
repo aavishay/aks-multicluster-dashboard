@@ -7116,6 +7116,9 @@ fn render_ca_injection(c: &Option<crate::webhooks::CaInjection>, now: chrono::Da
     lines.join("\n")
 }
 
+/// How much of a webhook configuration's manifest to keep.
+const WEBHOOK_MANIFEST_MAX_LINES: usize = 300;
+
 /// A webhook configuration is a promise that the API server can reach and
 /// trust a server before it admits what the rules match: what can be wrong
 /// is a server that is not there, one it does not trust, or a promise so
@@ -7128,7 +7131,15 @@ pub async fn build_webhook_diagnosis_payload(context_name: &str, kind: &str, nam
     let backends = redact::redact(&render_webhook_backends(&d));
     let injection = redact::redact(&render_ca_injection(&d.ca_injection, now));
     let rejections = redact::redact(&render_nap_events(&d.rejections, "(no Warning event in the cluster names its webhooks)", true, 20));
-    let manifest = redact::redact(&d.manifest);
+    // Redacted whole, then cut to length, so a PEM block is never cut off
+    // from the END line its rule needs. Every field the diagnosis uses is
+    // summarised per webhook above it; a configuration of two dozen webhooks
+    // (Kyverno's, say) runs to a thousand lines that only repeat that.
+    let mut manifest = redact::redact(&d.manifest);
+    let lines: Vec<&str> = manifest.text.lines().collect();
+    if lines.len() > WEBHOOK_MANIFEST_MAX_LINES {
+        manifest.text = format!("{}\n# … {} more lines, each webhook summarised above", lines[..WEBHOOK_MANIFEST_MAX_LINES].join("\n"), lines.len() - WEBHOOK_MANIFEST_MAX_LINES);
+    }
 
     let redaction_summary = redact::Redacted::merge([&webhooks, &backends, &injection, &rejections, &manifest]).summary();
 
