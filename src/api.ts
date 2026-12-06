@@ -48,6 +48,7 @@ import type {
   ResourceKind,
   ConfigMapInfo,
   PdbInfo,
+  WebhookConfigInfo,
   JobInfo,
   SecretStoresResult,
   ServiceAccountInfo,
@@ -229,6 +230,8 @@ export const api = {
   aiBuildExternalSecretDiagnosis: (contextName: string, namespace: string, name: string) =>
     invoke<ClaudeDiagnosisPayload>("ai_build_external_secret_diagnosis", { contextName, namespace, name }),
   aiBuildPvDiagnosis: (contextName: string, name: string) => invoke<ClaudeDiagnosisPayload>("ai_build_pv_diagnosis", { contextName, name }),
+  aiBuildWebhookDiagnosis: (contextName: string, kind: string, name: string) =>
+    invoke<ClaudeDiagnosisPayload>("ai_build_webhook_diagnosis", { contextName, kind, name }),
   aiBuildConfigDiagnosis: (contextName: string, kind: string, namespace: string, name: string) =>
     invoke<ClaudeDiagnosisPayload>("ai_build_config_diagnosis", { contextName, kind, namespace, name }),
   aiBuildServiceAccountDiagnosis: (contextName: string, namespace: string, name: string) =>
@@ -296,6 +299,7 @@ export const api = {
     invoke<EventInfo[]>("get_object_events", { contextName, kind, namespace, name, uid }),
   getServiceAccounts: (contextName: string) => invoke<ServiceAccountInfo[]>("get_service_accounts", { contextName }),
   getPdbs: (contextName: string) => invoke<PdbInfo[]>("get_pdbs", { contextName }),
+  getWebhooks: (contextName: string) => invoke<WebhookConfigInfo[]>("get_webhooks", { contextName }),
   getJobs: (contextName: string) => invoke<JobInfo[]>("get_jobs", { contextName }),
   getExternalSecretDetail: (contextName: string, namespace: string, name: string) =>
     invoke<ExternalSecretDetail>("get_external_secret_detail", { contextName, namespace, name }),

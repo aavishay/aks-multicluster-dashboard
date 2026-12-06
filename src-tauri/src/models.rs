@@ -1591,6 +1591,69 @@ pub struct JobInfo {
     pub created_at: Option<String>,
 }
 
+/// A webhook's CEL matchCondition. Mirrors `WebhookMatchCondition` in types.ts.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct WebhookMatchCondition {
+    pub name: String,
+    pub expression: String,
+}
+
+/// One webhook of a Mutating or ValidatingWebhookConfiguration, and whether
+/// the API server can reach it. Mirrors `WebhookInfo` in types.ts.
+#[derive(Serialize, Clone, Debug, PartialEq, Default)]
+pub struct WebhookInfo {
+    pub name: String,
+    /// `ns/name:port/path` for a Service, or the URL.
+    pub target: String,
+    /// Empty for a URL.
+    pub service_namespace: String,
+    pub service_name: String,
+    pub port: i32,
+    /// `Fail` (the default) or `Ignore`.
+    pub failure_policy: String,
+    pub timeout_seconds: i32,
+    pub side_effects: String,
+    pub match_policy: String,
+    /// `IfNeeded` or `Never`; empty for a validating webhook.
+    pub reinvocation_policy: String,
+    /// Each rule as `CREATE,UPDATE pods, deployments (groups core, apps)`.
+    pub rules: Vec<String>,
+    /// As label selector queries; empty matches everything.
+    pub namespace_selector: String,
+    pub object_selector: String,
+    /// Its CEL matchConditions, each with its expression: they can exclude
+    /// what both selectors pick, and nothing here evaluates them.
+    pub match_conditions: Vec<WebhookMatchCondition>,
+    /// How many certificates its caBundle holds, and when the last to
+    /// expire does (RFC 3339).
+    pub ca_certificates: usize,
+    pub ca_expires_at: Option<String>,
+    /// Ready endpoints behind its Service's port; `None` for a URL, an
+    /// ExternalName, or when they could not be read.
+    pub ready_endpoints: Option<usize>,
+    pub healthy: bool,
+    pub problem: Option<String>,
+}
+
+/// A Mutating or ValidatingWebhookConfiguration. Mirrors
+/// `WebhookConfigInfo` in types.ts.
+#[derive(Serialize, Clone, Debug, PartialEq, Default)]
+pub struct WebhookConfigInfo {
+    /// `MutatingWebhookConfiguration` or `ValidatingWebhookConfiguration`.
+    pub kind: String,
+    pub name: String,
+    pub webhooks: Vec<WebhookInfo>,
+    pub healthy: bool,
+    /// The first failing webhook's problem, by name.
+    pub problem: Option<String>,
+    /// Whether a failing webhook has failurePolicy Fail, so the API server
+    /// rejects what it matches rather than admitting it unchecked.
+    pub blocking: bool,
+    pub age_days: i64,
+    pub age_seconds: i64,
+    pub created_at: Option<String>,
+}
+
 /// A PodDisruptionBudget, and whether it lets a drain through. Mirrors
 /// `PdbInfo` in types.ts.
 #[derive(Serialize, Clone, Debug, PartialEq, Default)]

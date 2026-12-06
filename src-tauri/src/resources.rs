@@ -53,6 +53,8 @@ enum Kind {
     TLSRoute,
     TCPRoute,
     UDPRoute,
+    MutatingWebhookConfiguration,
+    ValidatingWebhookConfiguration,
 }
 
 impl Kind {
@@ -78,6 +80,8 @@ impl Kind {
             "TLSRoute" => Ok(Self::TLSRoute),
             "TCPRoute" => Ok(Self::TCPRoute),
             "UDPRoute" => Ok(Self::UDPRoute),
+            "MutatingWebhookConfiguration" => Ok(Self::MutatingWebhookConfiguration),
+            "ValidatingWebhookConfiguration" => Ok(Self::ValidatingWebhookConfiguration),
             other => Err(format!("Unknown resource kind '{other}'")),
         }
     }
@@ -119,11 +123,16 @@ impl Kind {
             Self::TLSRoute => gateway("TLSRoute", "tlsroutes"),
             Self::TCPRoute => gateway("TCPRoute", "tcproutes"),
             Self::UDPRoute => gateway("UDPRoute", "udproutes"),
+            Self::MutatingWebhookConfiguration => vec![ApiResource::erase::<k8s_openapi::api::admissionregistration::v1::MutatingWebhookConfiguration>(&())],
+            Self::ValidatingWebhookConfiguration => vec![ApiResource::erase::<k8s_openapi::api::admissionregistration::v1::ValidatingWebhookConfiguration>(&())],
         }
     }
 
     fn namespaced(self) -> bool {
-        !matches!(self, Self::Namespace | Self::PersistentVolume | Self::ClusterSecretStore | Self::GatewayClass)
+        !matches!(
+            self,
+            Self::Namespace | Self::PersistentVolume | Self::ClusterSecretStore | Self::GatewayClass | Self::MutatingWebhookConfiguration | Self::ValidatingWebhookConfiguration
+        )
     }
 }
 

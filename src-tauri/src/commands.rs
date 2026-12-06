@@ -730,6 +730,11 @@ pub async fn ai_build_pv_diagnosis(context_name: String, name: String) -> Result
 }
 
 #[tauri::command]
+pub async fn ai_build_webhook_diagnosis(context_name: String, kind: String, name: String) -> Result<ClaudeDiagnosisPayload, String> {
+    with_retry(&context_name, || claude::build_webhook_diagnosis_payload(&context_name, &kind, &name)).await
+}
+
+#[tauri::command]
 pub async fn ai_build_pvc_diagnosis(context_name: String, namespace: String, name: String) -> Result<ClaudeDiagnosisPayload, String> {
     with_retry(&context_name, || claude::build_pvc_diagnosis_payload(&context_name, &namespace, &name)).await
 }
@@ -913,6 +918,11 @@ pub async fn get_jobs(context_name: String) -> Result<Vec<JobInfo>, String> {
 #[tauri::command]
 pub async fn get_pdbs(context_name: String) -> Result<Vec<PdbInfo>, String> {
     with_retry(&context_name, || resources::get_pdbs(&context_name)).await
+}
+
+#[tauri::command]
+pub async fn get_webhooks(context_name: String) -> Result<Vec<crate::models::WebhookConfigInfo>, String> {
+    with_retry(&context_name, || crate::webhooks::get_webhooks(&context_name)).await
 }
 
 #[tauri::command]
