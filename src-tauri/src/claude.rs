@@ -4128,6 +4128,18 @@ fn render_gateway_class_parameters(p: &Option<crate::gateway_api::ClassParameter
     }
 }
 
+/// How much of a parameters object's YAML to keep.
+const PARAMETERS_MAX_LINES: usize = 150;
+
+/// The first `max` lines of already-redacted text, and how many were left out.
+fn cap_lines(text: &str, max: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= max {
+        return text.to_string();
+    }
+    format!("{}\n# … {} more lines", lines[..max].join("\n"), lines.len() - max)
+}
+
 /// How many of a class's Gateways to name; the rest are counted.
 const DIAGNOSE_CLASS_GATEWAYS: usize = 20;
 
@@ -4137,7 +4149,7 @@ fn render_gateway_class_gateways(gateways: &[crate::models::GatewayInfo], read_e
         lines.push("(no Gateway uses this class)".to_string());
     } else {
         let failing = gateways.iter().filter(|g| !g.healthy).count();
-        lines.push(format!("{} Gateways, {failing} not programmed", gateways.len()));
+        lines.push(format!("{} Gateways, {failing} failing", gateways.len()));
         for g in gateways.iter().take(DIAGNOSE_CLASS_GATEWAYS) {
             lines.push(match &g.problem {
                 Some(p) if !g.healthy => format!("- {}/{}: FAILING — {p}", g.namespace, g.name),
@@ -4148,12 +4160,12 @@ fn render_gateway_class_gateways(gateways: &[crate::models::GatewayInfo], read_e
         let rest = gateways.get(DIAGNOSE_CLASS_GATEWAYS..).unwrap_or_default();
         match rest.iter().filter(|g| !g.healthy).count() {
             _ if rest.is_empty() => {}
-            0 => lines.push(format!("… and {} more, all programmed", rest.len())),
+            0 => lines.push(format!("… and {} more, none failing", rest.len())),
             n => lines.push(format!("… and {} more, {n} of them failing", rest.len())),
         }
     }
     if let Some(e) = read_error {
-        lines.push(format!("(some Gateway API kinds could not be listed, so this may be incomplete: {e})"));
+        lines.push(format!("(Gateways unavailable: {e})"));
     }
     lines.join("\n")
 }
@@ -4165,7 +4177,16 @@ pub async fn build_gateway_class_diagnosis_payload(context_name: &str, name: &st
     let d = crate::gateway_api::get_gateway_class_diagnostics(context_name, name).await?;
 
     let state = redact::redact(&render_gateway_class_state(&d.class, &d.bundle));
-    let parameters = redact::redact(&render_gateway_class_parameters(&d.parameters));
+    // Redacted whole, then cut to length: cut first, a PEM block could lose
+    // the END line the redaction rule needs and reach the payload intact.
+    let mut class_parameters = d.parameters;
+    let mut parameters_object = None;
+    if let Some(crate::gateway_api::ClassParameters { read: crate::gateway_api::ClassParametersRead::Found(yaml), .. }) = class_parameters.as_mut() {
+        let r = redact::redact(yaml);
+        *yaml = cap_lines(&r.text, PARAMETERS_MAX_LINES);
+        parameters_object = Some(r);
+    }
+    let parameters = redact::redact(&render_gateway_class_parameters(&class_parameters));
     let gateways = redact::redact(&render_gateway_class_gateways(&d.gateways, &d.read_error));
     let none = if d.class.controller.is_empty() {
         "(the class names no controller)".to_string()
@@ -4177,7 +4198,7 @@ pub async fn build_gateway_class_diagnosis_payload(context_name: &str, name: &st
     let events = redact::redact(&render_nap_events(&d.events, "(no events for this GatewayClass)", false, 25));
     let manifest = redact::redact(&d.manifest);
 
-    let redaction_summary = redact::Redacted::merge([&state, &parameters, &gateways, &controllers, &logs, &events, &manifest]).summary();
+    let redaction_summary = redact::Redacted::merge([&state, &parameters, &gateways, &controllers, &logs, &events, &manifest].into_iter().chain(parameters_object.as_ref())).summary();
 
     let prompt = format!(
         "GatewayClass {name}.\n\n\
@@ -10262,10 +10283,21 @@ no endpoints available for service \"example-metrics-victoria-metrics-operator\"
         assert_eq!(render_gateway_class_gateways(&[], &None), "(no Gateway uses this class)");
         assert_eq!(
             render_gateway_class_gateways(&[gateway("a", Some("Programmed is False: AddressNotAssigned")), gateway("b", None)], &None),
-            "2 Gateways, 1 not programmed\n- edge/a: FAILING — Programmed is False: AddressNotAssigned\n- edge/b: accepted and programmed, 2 routes attached"
+            "2 Gateways, 1 failing\n- edge/a: FAILING — Programmed is False: AddressNotAssigned\n- edge/b: accepted and programmed, 2 routes attached"
         );
         let many: Vec<_> = (0..DIAGNOSE_CLASS_GATEWAYS + 3).map(|i| gateway(&format!("g{i}"), None)).collect();
-        assert!(render_gateway_class_gateways(&many, &Some("Failed to list Gateways".into())).ends_with("… and 3 more, all programmed\n(some Gateway API kinds could not be listed, so this may be incomplete: Failed to list Gateways)"));
+        assert!(render_gateway_class_gateways(&many, &None).ends_with("… and 3 more, none failing"));
+        assert_eq!(render_gateway_class_gateways(&[], &Some("Failed to list Gateways: forbidden".into())), "(no Gateway uses this class)\n(Gateways unavailable: Failed to list Gateways: forbidden)");
+        assert_eq!(cap_lines("a\nb\nc", 2), "a\nb\n# … 1 more lines");
+        assert_eq!(cap_lines("a\nb", 2), "a\nb");
+        // A private key that straddles the cut is redacted whole first.
+        let mut yaml: Vec<String> = (0..PARAMETERS_MAX_LINES - 2).map(|i| format!("k{i}: v")).collect();
+        yaml.push("key: |".into());
+        yaml.push("  -----BEGIN PRIVATE KEY-----".into());
+        yaml.extend((0..10).map(|_| "  MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7".to_string()));
+        yaml.push("  -----END PRIVATE KEY-----".into());
+        let capped = cap_lines(&redact::redact(&yaml.join("\n")).text, PARAMETERS_MAX_LINES);
+        assert!(!capped.contains("MIIEvQ"), "{capped}");
     }
 
     #[test]

@@ -1344,13 +1344,12 @@ pub async fn get_route_diagnostics(context_name: &str, kind: &str, namespace: &s
 /// cluster's CRDs come from, which a controller's SupportedVersion checks.
 const GATEWAY_CLASS_CRD: &str = "gatewayclasses.gateway.networking.k8s.io";
 
-/// How much of a parameters object's YAML to keep.
-const PARAMETERS_MAX_LINES: usize = 150;
-
 /// What a class's `parametersRef` names, as read.
 #[derive(Debug, PartialEq)]
 pub enum ClassParametersRead {
-    /// The object as YAML, without managed fields or last-applied.
+    /// The object as YAML, without managed fields or last-applied, whole:
+    /// it is redacted before it is cut to length, so a PEM block is never
+    /// cut off from the END line its rule needs.
     Found(String),
     /// A ConfigMap or Secret, by its key names and sizes only.
     Keys(String),
@@ -1384,7 +1383,7 @@ pub struct GatewayClassDiagnostics {
     pub bundle: Result<Option<(String, String)>, String>,
     /// The Gateways of this class, failing first.
     pub gateways: Vec<GatewayInfo>,
-    /// Kinds that failed to list, which may leave the Gateways short.
+    /// Why the Gateways could not be listed, leaving them empty.
     pub read_error: Option<String>,
     pub controllers: Result<Vec<k8s::IngressControllerWorkload>, String>,
     pub controller_logs: Option<Result<(usize, Vec<String>), String>>,
@@ -1449,14 +1448,7 @@ async fn read_class_parameters(client: &kube::Client, group: &str, kind: &str, n
     };
     match api.get_opt(name).await {
         Ok(Some(obj)) => match manifest_of(obj) {
-            Ok(yaml) => {
-                let lines: Vec<&str> = yaml.lines().collect();
-                let mut text = lines.iter().take(PARAMETERS_MAX_LINES).copied().collect::<Vec<_>>().join("\n");
-                if lines.len() > PARAMETERS_MAX_LINES {
-                    text.push_str(&format!("\n# … {} more lines", lines.len() - PARAMETERS_MAX_LINES));
-                }
-                ClassParametersRead::Found(text)
-            }
+            Ok(yaml) => ClassParametersRead::Found(yaml),
             Err(e) => ClassParametersRead::Failed(e),
         },
         Ok(None) => ClassParametersRead::NotFound,
@@ -1477,11 +1469,21 @@ async fn read_bundle(client: &kube::Client) -> Result<Option<(String, String)>, 
     }))
 }
 
+/// The parameters object a class's log lines may name: its kind, its
+/// namespace (empty for a cluster-scoped kind) and its name.
+pub(crate) struct ParametersRef<'a> {
+    pub kind: &'a str,
+    pub namespace: &'a str,
+    pub name: &'a str,
+}
+
 /// Whether a controller's log line is about this class or its parameters:
 /// the class's name as a whole token on a line that says GatewayClass, or
-/// the parameters object's name on a line that names its kind. Access log
-/// lines are skipped, as for an Ingress controller.
-pub(crate) fn class_log_line_is_about(line: &str, class: &str, parameters: Option<(&str, &str)>) -> bool {
+/// the parameters object on a line that names its kind — by namespace and
+/// name, as an Ingress controller's lines are matched, when it is
+/// namespaced, so another namespace's object of the same name is not taken
+/// for it. Access log lines are skipped.
+pub(crate) fn class_log_line_is_about(line: &str, class: &str, parameters: Option<&ParametersRef>) -> bool {
     if line.contains(" HTTP/1.") || line.contains(" HTTP/2") || line.contains("\"GET ") || line.contains("\"POST ") {
         return false;
     }
@@ -1489,7 +1491,10 @@ pub(crate) fn class_log_line_is_about(line: &str, class: &str, parameters: Optio
     let tokens: Vec<&str> = line.split(|c: char| !word(c)).collect();
     let lower = line.to_ascii_lowercase();
     let about_class = !class.is_empty() && lower.contains("gatewayclass") && tokens.contains(&class);
-    let about_parameters = parameters.is_some_and(|(kind, name)| !name.is_empty() && lower.contains(&kind.to_ascii_lowercase()) && tokens.contains(&name));
+    let about_parameters = parameters.is_some_and(|p| {
+        let named = if p.namespace.is_empty() { tokens.contains(&p.name) } else { k8s::ingress_log_line_is_about(line, p.namespace, &[p.name.to_string()]) };
+        !p.name.is_empty() && lower.contains(&p.kind.to_ascii_lowercase()) && named
+    });
     about_class || about_parameters
 }
 
@@ -1525,14 +1530,18 @@ pub async fn get_gateway_class_diagnostics(context_name: &str, name: &str) -> Re
             .map_err(|e| format!("Failed to list events for '{name}': {e}"))
     };
     let controller_names: Vec<String> = [class.controller.clone()].into_iter().filter(|c| !c.is_empty()).collect();
-    let (all, parameters, bundle, events, controllers) =
-        tokio::join!(read_all(&client, &served), parameters_fut, read_bundle(&client), events_fut, find_controllers(&client, &controller_names));
+    let (gateways, parameters, bundle, events, controllers) =
+        tokio::join!(list_kind(&client, &served, "Gateway"), parameters_fut, read_bundle(&client), events_fut, find_controllers(&client, &controller_names));
     let parameters = parameters.map(|read| ClassParameters { group: group.clone(), kind: kind.clone(), namespace: ns.clone(), name: param_name.clone(), read });
 
-    let mut gateways: Vec<GatewayInfo> = all.gateways.into_iter().filter(|g| g.class == name).collect();
+    let (gateways, read_error) = match gateways {
+        Ok(list) => (list, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    let mut gateways: Vec<GatewayInfo> = gateways.iter().map(gateway_info).filter(|g| g.class == name).collect();
     gateways.sort_by(|a, b| a.healthy.cmp(&b.healthy).then_with(|| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name))));
-    let about_parameters = parameters.as_ref().map(|p| (p.kind.as_str(), p.name.as_str()));
-    let controller_logs = controller_logs(&client, &controllers, |l| class_log_line_is_about(l, name, about_parameters)).await;
+    let about_parameters = parameters.as_ref().map(|p| ParametersRef { kind: &p.kind, namespace: &p.namespace, name: &p.name });
+    let controller_logs = controller_logs(&client, &controllers, |l| class_log_line_is_about(l, name, about_parameters.as_ref())).await;
 
     Ok(GatewayClassDiagnostics {
         manifest: manifest_of(obj)?,
@@ -1540,7 +1549,7 @@ pub async fn get_gateway_class_diagnostics(context_name: &str, name: &str) -> Re
         parameters,
         bundle,
         gateways,
-        read_error: all.error,
+        read_error,
         controllers,
         controller_logs,
         events,
@@ -1934,15 +1943,23 @@ mod tests {
     #[test]
     fn class_log_lines_are_matched_by_the_class_or_its_parameters() {
         let zap = |msg: &str, fields: &str| format!("2026-12-06T10:00:00.000Z\terror\tprovider\tkubernetes/controller.go:300\t{msg}\t{fields}");
-        let params = Some(("EnvoyProxy", "proxy-config"));
+        let params = ParametersRef { kind: "EnvoyProxy", namespace: "envoy-gateway-system", name: "proxy-config" };
+        let params = Some(&params);
         assert!(class_log_line_is_about(&zap("failed to process GatewayClass", r#"{"gatewayclass":"eg"}"#), "eg", params));
         // The name alone, on a line about something else, is not enough.
         assert!(!class_log_line_is_about(&zap("reconciling gateway", r#"{"namespace":"eg","name":"web"}"#), "eg", params));
         assert!(!class_log_line_is_about(&zap("failed to process GatewayClass", r#"{"gatewayclass":"eg-internal"}"#), "eg", params));
         assert!(class_log_line_is_about(&zap("failed to get EnvoyProxy", r#"{"namespace":"envoy-gateway-system","name":"proxy-config"}"#), "eg", params));
-        assert!(!class_log_line_is_about(&zap("failed to get Service", r#"{"name":"proxy-config"}"#), "eg", params));
+        assert!(class_log_line_is_about(&zap("invalid EnvoyProxy envoy-gateway-system/proxy-config", "{}"), "eg", params));
+        // Another namespace's object of the same name is not this class's.
+        assert!(!class_log_line_is_about(&zap("failed to get EnvoyProxy", r#"{"namespace":"team-b","name":"proxy-config"}"#), "eg", params));
+        assert!(!class_log_line_is_about(&zap("failed to get EnvoyProxy", r#"{"name":"proxy-config"}"#), "eg", params));
+        assert!(!class_log_line_is_about(&zap("failed to get Service", r#"{"namespace":"envoy-gateway-system","name":"proxy-config"}"#), "eg", params));
         assert!(!class_log_line_is_about(r#"10.0.0.1 - - "GET /gatewayclass/eg HTTP/1.1" 200"#, "eg", params));
         assert!(!class_log_line_is_about(&zap("failed to get EnvoyProxy", r#"{"name":"proxy-config"}"#), "eg", None));
+        // A cluster-scoped kind has no namespace to match: its name is enough.
+        let cluster = ParametersRef { kind: "GatewayConfig", namespace: "", name: "shared" };
+        assert!(class_log_line_is_about(&zap("invalid GatewayConfig", r#"{"name":"shared"}"#), "eg", Some(&cluster)));
     }
 
     /// Builds the diagnosis payload for every GatewayClass and prints counts
