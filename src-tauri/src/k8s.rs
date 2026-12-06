@@ -1344,6 +1344,14 @@ pub async fn get_workloads(context_name: &str) -> Result<Vec<WorkloadInfo>, Stri
         daemonsets.list(&lp),
     );
 
+    // One list failing (RBAC that forbids DaemonSets) still shows the other
+    // two. All three failing is the cluster not answering, and an empty list
+    // would read as "no workloads" — on the Overview's Diagnose, as "every
+    // workload has its replicas" — so it is an error, which `with_retry` retries.
+    if let (Err(e), Err(_), Err(_)) = (&deployments_result, &statefulsets_result, &daemonsets_result) {
+        return Err(format!("Failed to list workloads: {e}"));
+    }
+
     let mut out = Vec::new();
 
     if let Ok(list) = deployments_result {

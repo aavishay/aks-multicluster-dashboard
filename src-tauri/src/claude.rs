@@ -559,6 +559,51 @@ Some values are replaced with [REDACTED] before you see them — secrets and \
 personal data are stripped deliberately. Do not speculate about redacted \
 contents, and do not ask for them.";
 
+const DIAGNOSE_CLUSTER_SYSTEM: &str = "\
+You triage a whole Kubernetes cluster (usually AKS) for an experienced SRE.
+
+You are given what is failing across it, read from the same lists its \
+dashboard shows: the API server's version; its nodes — those not Ready, \
+cordoned, reporting a fault condition or near full, and the kubelet \
+versions; its pods that are failing, grouped by what they fail with, and \
+those restarting often; workloads short of replicas; the Warning events of \
+the last hour grouped by reason; APIServices that are not available; \
+admission webhooks the API server cannot reach; PodDisruptionBudgets that \
+block every eviction; ResourceQuotas nearly or wholly used; namespaces stuck \
+Terminating; volume claims not bound; and Node Auto Provisioning's \
+NodePools that are not ready. Respond with:
+1. A verdict in one line: healthy, degraded, or broken — and why.
+2. The problems, most impactful first. Join symptoms that share a cause \
+into one problem: pods Pending with FailedScheduling, a NodePool not ready \
+and nodes at their limit are one capacity problem; FailedCreate on many \
+ReplicaSets naming one webhook is that webhook; an unavailable APIService \
+explains namespaces that will not finish terminating and HPAs that cannot \
+read metrics. For each, the evidence (cite the section and the objects) and \
+the object to open next — each node, workload, pod, webhook configuration, \
+PodDisruptionBudget, namespace, volume claim and NodePool has its own \
+Diagnose in the dashboard, which reads far more about it than this does.
+3. What is noise: a few Warning events that are routine (a probe failing \
+once during a rollout, a pod evicted by a scale-down) are not problems; say \
+so briefly rather than listing them as such.
+
+Weigh breadth: one pod crash looping in a test namespace matters less than a \
+webhook rejecting every deployment, a node pool that cannot grow, or system \
+pods failing in kube-system.
+
+Weigh age too: each Warning reason says how many objects it hit and how long \
+the oldest has been going on. One that is new this hour is likely what just \
+changed; one going on for weeks is chronic — still worth naming, but not as \
+the cause of something that started today.
+
+If the cluster is healthy, say so plainly rather than inventing a problem.
+
+Be direct; assume fluency with kubectl. If the evidence is genuinely \
+insufficient, say so and name what would settle it.
+
+Some values are replaced with [REDACTED] before you see them — secrets and \
+personal data are stripped deliberately. Do not speculate about redacted \
+contents, and do not ask for them.";
+
 const DIAGNOSE_PV_SYSTEM: &str = "\
 You diagnose Kubernetes PersistentVolumes on AKS for an experienced SRE.
 
@@ -8781,6 +8826,395 @@ fn approx_tokens(text: &str) -> u32 {
     (text.chars().count() as f64 / 4.0).ceil() as u32
 }
 
+// ---- Cluster triage ---------------------------------------------------------
+
+/// How many examples, groups and objects each cluster section names; the
+/// rest are counted.
+const CLUSTER_EXAMPLES: usize = 3;
+const CLUSTER_GROUPS: usize = 12;
+const CLUSTER_OBJECTS: usize = 15;
+
+/// `a, b, c and 4 more`.
+fn named_some(names: &[String], max: usize) -> String {
+    let shown = names.iter().take(max).cloned().collect::<Vec<_>>().join(", ");
+    if names.len() > max { format!("{shown} and {} more", names.len() - max) } else { shown }
+}
+
+/// The first `max` characters of a message, on one line.
+fn one_line(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > max { format!("{}…", flat.chars().take(max).collect::<String>()) } else { flat }
+}
+
+/// Lines listing objects, capped, with how many more there are.
+fn capped_lines(mut lines: Vec<String>, max: usize, none: &str) -> String {
+    if lines.is_empty() {
+        return none.to_string();
+    }
+    let more = lines.len().saturating_sub(max);
+    lines.truncate(max);
+    if more > 0 {
+        lines.push(format!("… and {more} more"));
+    }
+    lines.join("\n")
+}
+
+fn render_cluster_nodes(nodes: &Result<Vec<crate::models::NodeInfo>, String>) -> String {
+    let nodes = match nodes {
+        Ok(n) if n.is_empty() => return "(the cluster has no nodes)".to_string(),
+        Ok(n) => n,
+        Err(e) => return format!("(nodes unavailable: {e})"),
+    };
+    let not_ready: Vec<&crate::models::NodeInfo> = nodes.iter().filter(|n| !n.ready).collect();
+    let cordoned: Vec<String> = nodes.iter().filter(|n| n.unschedulable).map(|n| n.name.clone()).collect();
+    let mut versions: Vec<(String, usize)> = Vec::new();
+    for n in nodes {
+        match versions.iter_mut().find(|(v, _)| *v == n.kubelet_version) {
+            Some((_, c)) => *c += 1,
+            None => versions.push((n.kubelet_version.clone(), 1)),
+        }
+    }
+    versions.sort();
+    let mut lines = vec![format!(
+        "{} nodes, {} Ready, {} cordoned; kubelet {}",
+        nodes.len(),
+        nodes.len() - not_ready.len(),
+        cordoned.len(),
+        versions.iter().map(|(v, c)| format!("{v} ×{c}")).collect::<Vec<_>>().join(", ")
+    )];
+    for n in not_ready.iter().take(CLUSTER_OBJECTS) {
+        let pool = n.node_pool.as_deref().map(|p| format!(", NodePool {p}")).unwrap_or_default();
+        lines.push(format!("- {} NOT READY (age {}d{pool}{})", n.name, n.age_days, n.zone.as_deref().map(|z| format!(", zone {z}")).unwrap_or_default()));
+    }
+    if not_ready.len() > CLUSTER_OBJECTS {
+        lines.push(format!("… and {} more not Ready", not_ready.len() - CLUSTER_OBJECTS));
+    }
+    // A condition other than Ready that is True is a fault: the kubelet's
+    // pressure conditions, and the node problem detector's on AKS.
+    let mut faults: Vec<(String, Vec<String>)> = Vec::new();
+    for n in nodes {
+        for c in n.conditions.iter().filter(|c| c.as_str() != "Ready") {
+            match faults.iter_mut().find(|(k, _)| k == c) {
+                Some((_, names)) => names.push(n.name.clone()),
+                None => faults.push((c.clone(), vec![n.name.clone()])),
+            }
+        }
+    }
+    for (condition, names) in &faults {
+        lines.push(format!("- {condition} on {} node{}: {}", names.len(), if names.len() == 1 { "" } else { "s" }, named_some(names, CLUSTER_EXAMPLES)));
+    }
+    if !cordoned.is_empty() {
+        lines.push(format!("- cordoned: {}", named_some(&cordoned, CLUSTER_OBJECTS)));
+    }
+    // Near full by what the pods on them use now, where metrics are served.
+    let mut hot: Vec<(String, i64)> = Vec::new();
+    for n in nodes {
+        let memory = match (n.memory_usage_ki, n.memory_allocatable_ki) {
+            (Some(u), Some(a)) if a > 0 => u * 100 / a,
+            _ => 0,
+        };
+        let cpu = match (n.cpu_usage_millicores, quantity_value(&n.cpu_allocatable)) {
+            (Some(u), Some(a)) if a > 0.0 => (u as f64 / (a * 1000.0) * 100.0) as i64,
+            _ => 0,
+        };
+        if memory >= 90 || cpu >= 90 {
+            hot.push((format!("{} (memory {memory}%, CPU {cpu}%)", n.name), memory.max(cpu)));
+        }
+    }
+    hot.sort_by(|a, b| b.1.cmp(&a.1));
+    if !hot.is_empty() {
+        lines.push(format!("- near full by current use: {}", named_some(&hot.into_iter().map(|(n, _)| n).collect::<Vec<_>>(), CLUSTER_OBJECTS)));
+    }
+    if not_ready.is_empty() && faults.is_empty() && cordoned.is_empty() && lines.len() == 1 {
+        lines.push("every node is Ready and schedulable, and none reports a fault condition".to_string());
+    }
+    lines.join("\n")
+}
+
+fn render_cluster_pods(pods: &Result<Vec<crate::models::PodInfo>, String>) -> String {
+    use crate::cluster_diagnosis::{pod_failure_reason, pod_is_failing};
+    let pods = match pods {
+        Ok(p) => p,
+        Err(e) => return format!("(pods unavailable: {e})"),
+    };
+    // reason → (pods, namespaces, a message)
+    let mut groups: Vec<(String, Vec<String>, Vec<String>, String)> = Vec::new();
+    for p in pods.iter().filter(|p| pod_is_failing(p)) {
+        let reason = pod_failure_reason(p);
+        let id = format!("{}/{}", p.namespace, p.name);
+        match groups.iter_mut().find(|(r, ..)| *r == reason) {
+            Some((_, ids, namespaces, _)) => {
+                ids.push(id);
+                if !namespaces.contains(&p.namespace) {
+                    namespaces.push(p.namespace.clone());
+                }
+            }
+            None => groups.push((reason, vec![id], vec![p.namespace.clone()], p.failure_message.clone().unwrap_or_default())),
+        }
+    }
+    groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    let failing: usize = groups.iter().map(|g| g.1.len()).sum();
+    let mut lines = vec![format!("{} pods, {failing} failing", pods.len())];
+    for (reason, ids, namespaces, message) in groups.iter().take(CLUSTER_GROUPS) {
+        let message = if message.is_empty() { String::new() } else { format!(" — {}", one_line(message, 200)) };
+        lines.push(format!(
+            "- {reason}: {} pod{} in {} namespace{}, e.g. {}{message}",
+            ids.len(),
+            if ids.len() == 1 { "" } else { "s" },
+            namespaces.len(),
+            if namespaces.len() == 1 { "" } else { "s" },
+            named_some(ids, CLUSTER_EXAMPLES)
+        ));
+    }
+    if groups.len() > CLUSTER_GROUPS {
+        lines.push(format!("… and {} more reasons", groups.len() - CLUSTER_GROUPS));
+    }
+    // Running and ready now, but restarting: a crash loop between failures.
+    let mut restarting: Vec<&crate::models::PodInfo> = pods.iter().filter(|p| !pod_is_failing(p) && p.restarts >= 10).collect();
+    restarting.sort_by(|a, b| b.restarts.cmp(&a.restarts));
+    if !restarting.is_empty() {
+        let names: Vec<String> = restarting.iter().map(|p| format!("{}/{} ({})", p.namespace, p.name, p.restarts)).collect();
+        lines.push(format!("- running but restarted 10 times or more: {} pods, most first: {}", restarting.len(), named_some(&names, 5)));
+    }
+    lines.join("\n")
+}
+
+fn render_cluster_workloads(workloads: &Result<Vec<crate::models::WorkloadInfo>, String>) -> String {
+    let workloads = match workloads {
+        Ok(w) => w,
+        Err(e) => return format!("(workloads unavailable: {e})"),
+    };
+    let mut short: Vec<&crate::models::WorkloadInfo> = workloads.iter().filter(|w| !w.healthy && w.desired > 0).collect();
+    short.sort_by(|a, b| (b.desired - b.ready).cmp(&(a.desired - a.ready)).then_with(|| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name))));
+    let lines = short.iter().map(|w| format!("- {} {}/{}: {} of {} ready", w.kind, w.namespace, w.name, w.ready, w.desired)).collect();
+    capped_lines(lines, CLUSTER_OBJECTS, &format!("(all {} Deployments, StatefulSets and DaemonSets have the replicas they ask for)", workloads.len()))
+}
+
+fn render_cluster_warnings(events: &Result<Vec<crate::models::EventInfo>, String>, now: chrono::DateTime<chrono::Utc>) -> String {
+    let events = match events {
+        Ok(e) => e,
+        Err(e) => return format!("(events unavailable: {e})"),
+    };
+    let since = now - chrono::Duration::seconds(crate::cluster_diagnosis::WARNING_WINDOW_SECONDS);
+    let parse = |t: Option<&str>| t.and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.with_timezone(&chrono::Utc));
+    let recent = events.iter().filter(|e| parse(e.last_seen.as_deref()).is_none_or(|t| t >= since));
+    // An Event's count is every occurrence since it was first seen, which can
+    // be weeks: summing them under "the last hour" reads as a storm when it
+    // is one chronic object. So a reason is weighed by how many objects it
+    // hit, and says how long it has been going on instead.
+    struct Group {
+        reason: String,
+        objects: Vec<String>,
+        kinds: Vec<(String, usize)>,
+        first_seen: Option<chrono::DateTime<chrono::Utc>>,
+        message: String,
+    }
+    let mut groups: Vec<Group> = Vec::new();
+    for e in recent {
+        let object = if e.namespace.is_empty() { e.involved_object.clone() } else { format!("{}/{}", e.namespace, e.involved_object) };
+        let group = match groups.iter_mut().position(|g| g.reason == e.reason) {
+            Some(i) => &mut groups[i],
+            None => {
+                groups.push(Group { reason: e.reason.clone(), objects: Vec::new(), kinds: Vec::new(), first_seen: None, message: e.message.clone() });
+                groups.last_mut().expect("just pushed")
+            }
+        };
+        if let Some(t) = parse(e.first_seen.as_deref()) {
+            group.first_seen = Some(group.first_seen.map_or(t, |f| f.min(t)));
+        }
+        // An object reported twice (a Pod's container and the Pod) is one
+        // object, and counted under its kind once.
+        if group.objects.contains(&object) {
+            continue;
+        }
+        group.objects.push(object);
+        match group.kinds.iter_mut().find(|(k, _)| *k == e.object_kind) {
+            Some((_, n)) => *n += 1,
+            None => group.kinds.push((e.object_kind.clone(), 1)),
+        }
+    }
+    if groups.is_empty() {
+        return "(no Warning event in the last hour)".to_string();
+    }
+    groups.sort_by(|a, b| b.objects.len().cmp(&a.objects.len()).then_with(|| a.reason.cmp(&b.reason)));
+    let mut lines = Vec::new();
+    for g in groups.iter().take(CLUSTER_GROUPS) {
+        let kinds = g.kinds.iter().map(|(k, n)| format!("{k} ×{n}")).collect::<Vec<_>>().join(", ");
+        let age = match g.first_seen {
+            Some(t) if t >= since => "new this hour".to_string(),
+            Some(t) => format!("{}going on for {}", if g.objects.len() == 1 { "" } else { "the oldest " }, job_span((now - t).num_seconds())),
+            None => "since unknown".to_string(),
+        };
+        lines.push(format!(
+            "- {}: {} object{} ({kinds}), {age}, e.g. {} — {}",
+            g.reason,
+            g.objects.len(),
+            if g.objects.len() == 1 { "" } else { "s" },
+            named_some(&g.objects, CLUSTER_EXAMPLES),
+            one_line(&g.message, 240)
+        ));
+    }
+    if groups.len() > CLUSTER_GROUPS {
+        lines.push(format!("… and {} more reasons", groups.len() - CLUSTER_GROUPS));
+    }
+    lines.join("\n")
+}
+
+fn render_cluster_api_services(services: &Result<Vec<k8s_openapi::kube_aggregator::pkg::apis::apiregistration::v1::APIService>, String>) -> String {
+    let services = match services {
+        Ok(s) => s,
+        Err(e) => return format!("(APIServices unavailable: {e})"),
+    };
+    let down: Vec<String> = services
+        .iter()
+        .filter(|s| !s.status.as_ref().and_then(|st| st.conditions.as_ref()).is_some_and(|c| c.iter().any(|c| c.type_ == "Available" && c.status == "True")))
+        .map(render_api_service)
+        .collect();
+    capped_lines(down, CLUSTER_OBJECTS, &format!("(all {} APIServices are available)", services.len()))
+}
+
+fn render_cluster_webhooks(configs: &Result<Vec<crate::models::WebhookConfigInfo>, String>) -> String {
+    let configs = match configs {
+        Ok(c) => c,
+        Err(e) => return format!("(webhook configurations unavailable: {e})"),
+    };
+    let lines = configs
+        .iter()
+        .filter(|c| !c.healthy)
+        .map(|c| {
+            let effect = if c.blocking { "REJECTING what it matches (failurePolicy Fail)" } else { "skipped, so what it matches is admitted unchecked (failurePolicy Ignore)" };
+            format!("- {} {}: {} — {effect}", c.kind, c.name, c.problem.as_deref().unwrap_or_default())
+        })
+        .collect();
+    let hooks: Vec<&crate::models::WebhookInfo> = configs.iter().flat_map(|c| &c.webhooks).collect();
+    capped_lines(
+        lines,
+        CLUSTER_OBJECTS,
+        &format!(
+            "(the API server can reach every webhook: {} configurations, {} webhooks, {} of them failurePolicy Fail)",
+            configs.len(),
+            hooks.len(),
+            hooks.iter().filter(|w| w.failure_policy == "Fail").count()
+        ),
+    )
+}
+
+fn render_cluster_pdbs(pdbs: &Result<Vec<crate::models::PdbInfo>, String>, nodes: &Result<Vec<crate::models::NodeInfo>, String>) -> String {
+    let pdbs = match pdbs {
+        Ok(p) => p,
+        Err(e) => return format!("(PodDisruptionBudgets unavailable: {e})"),
+    };
+    let blocking: Vec<String> = pdbs
+        .iter()
+        .filter(|p| p.expected_pods > 0 && p.disruptions_allowed == 0)
+        .map(|p| format!("- {}/{}: 0 disruptions allowed, {} of {} pods healthy, needs {}", p.namespace, p.name, p.current_healthy, p.expected_pods, p.desired_healthy))
+        .collect();
+    let cordoned = nodes.as_ref().map(|n| n.iter().filter(|n| n.unschedulable).count()).unwrap_or(0);
+    let mut out = capped_lines(blocking.clone(), CLUSTER_OBJECTS, &format!("(none of the {} PodDisruptionBudgets blocks evictions)", pdbs.len()));
+    if !blocking.is_empty() && cordoned > 0 {
+        out.push_str(&format!("\n{cordoned} nodes are cordoned: a drain or upgrade of them waits on any of these with pods there"));
+    }
+    out
+}
+
+fn render_cluster_quotas(quotas: &Result<Vec<k8s_openapi::api::core::v1::ResourceQuota>, String>) -> String {
+    let quotas = match quotas {
+        Ok(q) => q,
+        Err(e) => return format!("(ResourceQuotas unavailable: {e})"),
+    };
+    let mut lines = Vec::new();
+    for q in quotas {
+        let st = q.status.clone().unwrap_or_default();
+        for (resource, hard) in st.hard.clone().unwrap_or_default() {
+            let Some(used) = st.used.as_ref().and_then(|u| u.get(&resource)) else { continue };
+            let (Some(u), Some(h)) = (quantity_value(&used.0), quantity_value(&hard.0)) else { continue };
+            let pct = if h > 0.0 { (u / h * 100.0).round() as i64 } else { 100 };
+            if u >= h || pct >= 90 {
+                lines.push(format!(
+                    "- {}/{} {resource}: used {} of {} ({pct}%){}",
+                    q.metadata.namespace.as_deref().unwrap_or_default(),
+                    q.metadata.name.as_deref().unwrap_or_default(),
+                    used.0,
+                    hard.0,
+                    if u >= h { " — EXHAUSTED" } else { " — nearly exhausted" }
+                ));
+            }
+        }
+    }
+    capped_lines(lines, CLUSTER_OBJECTS, &format!("(no resource of the {} ResourceQuotas is 90% used)", quotas.len()))
+}
+
+fn render_cluster_namespaces(namespaces: &Result<Vec<crate::models::NamespaceInfo>, String>) -> String {
+    match namespaces {
+        Ok(n) => capped_lines(
+            n.iter().filter(|n| n.status == "Terminating").map(|n| format!("- {}: Terminating", n.name)).collect(),
+            CLUSTER_OBJECTS,
+            &format!("(none of the {} namespaces is terminating)", n.len()),
+        ),
+        Err(e) => format!("(namespaces unavailable: {e})"),
+    }
+}
+
+fn render_cluster_pvcs(pvcs: &Result<Vec<crate::models::PvcInfo>, String>) -> String {
+    match pvcs {
+        Ok(p) => capped_lines(
+            p.iter()
+                .filter(|c| c.status != "Bound")
+                .map(|c| format!("- {}/{}: {}, class {}, {}d old", c.namespace, c.name, c.status, if c.storage_class.is_empty() { "none" } else { &c.storage_class }, c.age_days))
+                .collect(),
+            CLUSTER_OBJECTS,
+            &format!("(all {} volume claims are bound)", p.len()),
+        ),
+        Err(e) => format!("(volume claims unavailable: {e})"),
+    }
+}
+
+fn render_cluster_nap(nap: &Result<crate::models::NapResult, String>) -> String {
+    match nap {
+        Ok(n) if !n.installed => "(Node Auto Provisioning is not enabled)".to_string(),
+        Ok(n) => {
+            let mut lines: Vec<String> = n.node_pools.iter().filter(|p| !p.ready).map(|p| format!("- NodePool {}: NOT READY — {}", p.name, p.status_reason)).collect();
+            if let Some(e) = &n.error {
+                lines.push(format!("(some of it unavailable: {e})"));
+            }
+            capped_lines(lines, CLUSTER_OBJECTS, &format!("({} NodePools, all ready)", n.node_pools.len()))
+        }
+        Err(e) => format!("(Node Auto Provisioning unavailable: {e})"),
+    }
+}
+
+/// A cluster's triage: what is failing across it, kept to what points at
+/// a cause, each object left to its own diagnosis.
+pub async fn build_cluster_diagnosis_payload(context_name: &str) -> Result<ClaudeDiagnosisPayload, String> {
+    let d = crate::cluster_diagnosis::get_cluster_diagnostics(context_name).await?;
+    let now = chrono::Utc::now();
+
+    let version = match &d.version {
+        Ok(v) => format!("Kubernetes {v}"),
+        Err(e) => format!("(version unavailable: {e})"),
+    };
+    let sections = [
+        ("Cluster", version),
+        ("Nodes", render_cluster_nodes(&d.nodes)),
+        ("Pods failing, by what they fail with", render_cluster_pods(&d.pods)),
+        ("Workloads short of replicas", render_cluster_workloads(&d.workloads)),
+        ("Warning events in the last hour, by reason", render_cluster_warnings(&d.warnings, now)),
+        ("APIServices not available", render_cluster_api_services(&d.api_services)),
+        ("Admission webhooks the API server cannot reach", render_cluster_webhooks(&d.webhooks)),
+        ("PodDisruptionBudgets blocking every eviction", render_cluster_pdbs(&d.pdbs, &d.nodes)),
+        ("ResourceQuotas nearly used up", render_cluster_quotas(&d.quotas)),
+        ("Namespaces stuck terminating", render_cluster_namespaces(&d.namespaces)),
+        ("Volume claims not bound", render_cluster_pvcs(&d.pvcs)),
+        ("Node Auto Provisioning", render_cluster_nap(&d.nap)),
+    ];
+    let redacted: Vec<(&str, redact::Redacted)> = sections.iter().map(|(title, text)| (*title, redact::redact(text))).collect();
+    let redaction_summary = redact::Redacted::merge(redacted.iter().map(|(_, r)| r)).summary();
+    let body = redacted.iter().map(|(title, r)| format!("## {title}\n{}", r.text)).collect::<Vec<_>>().join("\n\n");
+    let prompt = format!("Cluster {context_name}.\n\n{body}");
+
+    Ok(ClaudeDiagnosisPayload { approx_tokens: approx_tokens(&prompt), prompt, redaction_summary, log_note: None })
+}
+
 /// Streams a diagnosis for an already-built payload.
 ///
 /// Takes the assembled prompt rather than re-gathering, so what is sent is
@@ -8812,6 +9246,7 @@ pub async fn diagnose(prompt: &str, kind: &str, on_token: tauri::ipc::Channel<St
         "ServiceAccount" => DIAGNOSE_SERVICE_ACCOUNT_SYSTEM,
         "ConfigMap" | "Secret" => DIAGNOSE_CONFIG_SYSTEM,
         "PersistentVolume" => DIAGNOSE_PV_SYSTEM,
+        "Cluster" => DIAGNOSE_CLUSTER_SYSTEM,
         "MutatingWebhookConfiguration" | "ValidatingWebhookConfiguration" => DIAGNOSE_WEBHOOK_SYSTEM,
         "DaemonSet" => DIAGNOSE_DAEMONSET_SYSTEM,
         "Deployment" => DIAGNOSE_DEPLOYMENT_SYSTEM,
@@ -12740,5 +13175,62 @@ no endpoints available for service \"example-metrics-victoria-metrics-operator\"
         println!("checked={checked} matched={matched} failing_was_not_first={not_first} wrong={wrong}");
         assert!(checked > 0, "no unhealthy workload with a failing container to check");
         assert_eq!(wrong, 0);
+    }
+
+    #[test]
+    fn a_cluster_triage_groups_pods_by_cause_and_weighs_warnings_by_objects_not_counts() {
+        let failing = |name: &str, ns: &str, container: &str, message: &str| PodInfo {
+            namespace: ns.into(),
+            failure_container: Some(container.into()),
+            failure_message: Some(format!("{container}: {message}")),
+            ..pod(name, "Running", "0/1", 40)
+        };
+        let pods = vec![
+            failing("api-1", "prod", "api", "CrashLoopBackOff: back-off 5m0s restarting failed container"),
+            failing("barcode-1", "scan", "barcode-service", "CrashLoopBackOff: back-off 10s restarting failed container"),
+            failing("worker-1", "prod", "worker", "OOMKilled (exit 137)"),
+            pod("web-1", "Running", "1/1", 0),
+            pod("flaky-1", "Running", "1/1", 25),
+        ];
+        let out = render_cluster_pods(&Ok(pods));
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "5 pods, 3 failing");
+        // One group across two Deployments' containers, not one per container.
+        assert!(lines[1].starts_with("- CrashLoopBackOff: 2 pods in 2 namespaces, e.g. prod/api-1, scan/barcode-1"), "{out}");
+        assert!(lines[2].starts_with("- OOMKilled (exit 137): 1 pod in 1 namespace"), "{out}");
+        assert!(!out.contains("- api:") && !out.contains("- barcode-service:"), "{out}");
+        assert!(lines[3].contains("restarted 10 times or more: 1 pods") && lines[3].contains("prod/flaky-1 (25)"), "{out}");
+
+        let now = chrono::DateTime::parse_from_rfc3339("2026-10-20T10:00:00Z").unwrap().with_timezone(&chrono::Utc);
+        let warning = |ns: &str, object: &str, kind: &str, reason: &str, count: i32, first: &str, last: &str| crate::models::EventInfo {
+            namespace: ns.into(),
+            involved_object: object.into(),
+            object_kind: kind.into(),
+            reason: reason.into(),
+            message: format!("{reason} happened"),
+            count,
+            first_seen: Some(first.into()),
+            last_seen: Some(last.into()),
+            ..Default::default()
+        };
+        let events = vec![
+            // One chronic object with a huge cumulative count, reported twice.
+            warning("prod", "Pod/api-1", "Pod", "BackOff", 675_577, "2026-10-08T10:00:00Z", "2026-10-20T09:59:00Z"),
+            warning("prod", "Pod/api-1", "Pod", "BackOff", 12, "2026-10-19T10:00:00Z", "2026-10-20T09:58:00Z"),
+            // Three objects, new this hour.
+            warning("prod", "Pod/web-1", "Pod", "FailedScheduling", 1, "2026-10-20T09:40:00Z", "2026-10-20T09:40:00Z"),
+            warning("prod", "Pod/web-2", "Pod", "FailedScheduling", 2, "2026-10-20T09:41:00Z", "2026-10-20T09:50:00Z"),
+            warning("", "Node/aks-1", "Node", "FailedScheduling", 1, "2026-10-20T09:45:00Z", "2026-10-20T09:45:00Z"),
+            // Outside the hour: left out.
+            warning("prod", "Pod/old-1", "Pod", "Unhealthy", 3, "2026-10-19T08:00:00Z", "2026-10-19T08:30:00Z"),
+        ];
+        let out = render_cluster_warnings(&Ok(events), now);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        // Ranked by objects hit, kinds counted per object, not per event.
+        assert!(lines[0].starts_with("- FailedScheduling: 3 objects (Pod ×2, Node ×1), new this hour, e.g. prod/Pod/web-1"), "{out}");
+        assert!(lines[1].starts_with("- BackOff: 1 object (Pod ×1), going on for 12d 0h, e.g. prod/Pod/api-1"), "{out}");
+        assert!(!out.contains("675"), "a cumulative count is not shown as this hour's: {out}");
+        assert_eq!(render_cluster_warnings(&Ok(vec![]), now), "(no Warning event in the last hour)");
     }
 }

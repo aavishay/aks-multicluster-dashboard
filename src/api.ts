@@ -232,6 +232,7 @@ export const api = {
   aiBuildPvDiagnosis: (contextName: string, name: string) => invoke<ClaudeDiagnosisPayload>("ai_build_pv_diagnosis", { contextName, name }),
   aiBuildWebhookDiagnosis: (contextName: string, kind: string, name: string) =>
     invoke<ClaudeDiagnosisPayload>("ai_build_webhook_diagnosis", { contextName, kind, name }),
+  aiBuildClusterDiagnosis: (contextName: string) => invoke<ClaudeDiagnosisPayload>("ai_build_cluster_diagnosis", { contextName }),
   aiBuildConfigDiagnosis: (contextName: string, kind: string, namespace: string, name: string) =>
     invoke<ClaudeDiagnosisPayload>("ai_build_config_diagnosis", { contextName, kind, namespace, name }),
   aiBuildServiceAccountDiagnosis: (contextName: string, namespace: string, name: string) =>

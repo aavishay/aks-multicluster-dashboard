@@ -6288,6 +6288,7 @@ function setMetricsRange(minutes: number) {
   diagnoseConfig,
   diagnosePv,
   diagnoseWebhook,
+  diagnoseCluster,
   confirmDiagnose,
   closeClaudeDiagnose,
   toggleDiagnosePayload,
@@ -7502,6 +7503,8 @@ function renderClaudeDiagnosePanel(): string {
                   ? "Its store, target, policies, refresh and conditions, what it maps from the provider, its store with how it signs in and whether it is ready, the Secrets and ServiceAccount the store signs in with (checked by key name, never value), the target Secret's type, key names and owner (never its values), ESO's controller and its log lines about it, its events, and its manifest."
                   : isWebhookKind(d.kind)
                   ? "Each webhook's target, failurePolicy, timeout, rules, selectors and caBundle (its certificates' count and expiry), and whether it is called for its own pods or kube-system's; each Service it calls with its port, ready endpoints, the pods behind it and their readiness, the events of those not ready and error lines from their logs; the cert-manager Certificate its caBundle is injected from; Warning events anywhere that name its webhooks; and its manifest with caBundles summarised."
+                  : d.kind === "Cluster"
+                  ? "What is failing across the cluster, read from the lists its tabs show: nodes not Ready, cordoned, reporting a fault or near full, and the kubelet versions; failing pods grouped by what they fail with, and pods restarting often; workloads short of replicas; the last hour's Warning events grouped by reason, with how many objects each hit and how long it has been going on; APIServices not available; admission webhooks the API server cannot reach; PodDisruptionBudgets blocking every eviction; ResourceQuotas nearly used up; namespaces stuck terminating; volume claims not bound; and NodePools not ready. Objects are named, a few per group, but nothing is read from inside them — each has its own Diagnose for that."
                   : d.kind === "PersistentVolume"
                   ? "Its phase and how long it has been in it, size, access modes, reclaim policy, source and node affinity; the claim it is bound to and whether that claim still exists and names it back; its StorageClass and CSI driver; how many nodes can use it; its VolumeAttachments; the pods that mount its claim; its events; and its manifest."
                   : d.kind === "ConfigMap" || d.kind === "Secret"
@@ -7897,7 +7900,12 @@ function renderOverview(): string {
     if (!ov.reachable) {
       return `<div class="rounded-md border border-status-critical/40 bg-status-critical/10 p-4 text-sm text-status-critical">Cluster unreachable: ${esc(ov.error) || "unknown error"}</div>`;
     }
+    // The cluster's own Diagnose, marked so Cmd+D on this tab — which has no
+    // table, so no row to focus — clicks it. See `diagnoseFromKeyboard`.
     return `
+      <div class="mb-3 flex items-center justify-end" data-overview-diagnose>
+        ${claudeDiagnoseButton(`window.__app.diagnoseCluster(${jsArg(ctxs[0])})`, "cluster")}
+      </div>
       <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
         ${statTile("Kubernetes version", ov.kubernetes_version || "—")}
         ${statTile("Nodes ready", `${ov.nodes_ready}/${ov.node_count}`, undefined, ov.nodes_ready === ov.node_count ? "good" : "critical")}
@@ -7957,7 +7965,7 @@ function renderOverview(): string {
                 return `<tr>${rowCheckboxCell("overview", ctx)}<td>${statusDot(false)}</td><td class="text-ink-primary">${esc(ctx)}</td><td colspan="5" class="text-status-critical">unreachable: ${esc(ov.error) || "unknown error"}</td></tr>`;
               }
               return `
-            <tr>
+            <tr${diagnoseAttrs({ what: "cluster", ctx, kind: "Cluster", namespace: "", name: ctx, container: "" })}>
               ${rowCheckboxCell("overview", ctx)}
               <td>${statusDot(ov.nodes_ready === ov.node_count)}</td>
               <td class="text-ink-primary">${esc(ctx)}</td>
@@ -9053,6 +9061,14 @@ function diagnosePv(ctx: string, name: string) {
 
 function diagnoseWebhook(ctx: string, kind: string, name: string) {
   startDiagnosis(ctx, kind, "", name, "", () => api.aiBuildWebhookDiagnosis(ctx, kind, name));
+}
+
+/**
+ * A whole cluster's triage, from the Overview. The subject's name is the
+ * context, so the panel reads "Diagnose <cluster>".
+ */
+function diagnoseCluster(ctx: string) {
+  startDiagnosis(ctx, "Cluster", "", ctx, "", () => api.aiBuildClusterDiagnosis(ctx));
 }
 
 function diagnoseConfig(ctx: string, kind: string, namespace: string, name: string) {
@@ -17267,6 +17283,9 @@ function runDiagnosis(s: DiagnoseSubject): boolean {
     case "webhook":
       diagnoseWebhook(ctx, s.kind || "ValidatingWebhookConfiguration", name);
       return true;
+    case "cluster":
+      diagnoseCluster(ctx);
+      return true;
     case "job":
       diagnoseJob(ctx, s.kind || "Job", ns, name);
       return true;
@@ -17318,6 +17337,14 @@ function diagnoseFromKeyboard(): "done" | "signed-out" | "nothing" {
     return "done";
   }
   if (isAnyDetailPanelOpen()) return "nothing";
+  // A single cluster's Overview has no table, so no row cursor: its own
+  // Diagnose button is the subject, clicked for the same reasons as a panel's.
+  const overview = state.activeTab === "overview" ? document.querySelector<HTMLButtonElement>("[data-overview-diagnose] [data-diagnose]") : null;
+  if (overview) {
+    if (overview.disabled) return "signed-out";
+    overview.click();
+    return "done";
+  }
   // Signed out answers the same as a disabled button would, for the same
   // reason — the keypress must not vanish.
   if (!focusedRowElement()?.dataset.diagnoseWhat) return "nothing";
