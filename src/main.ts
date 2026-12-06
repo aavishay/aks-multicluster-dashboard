@@ -29,6 +29,8 @@ import type {
   PodReference,
   ConfigMapInfo,
   PdbInfo,
+  WebhookConfigInfo,
+  WebhookKind,
   JobInfo,
   SecretStoreInfo,
   SecretStoresResult,
@@ -881,6 +883,7 @@ interface AppState {
   configmaps: Map<string, ConfigMapInfo[]>;
   serviceAccounts: Map<string, ServiceAccountInfo[]>;
   pdbs: Map<string, PdbInfo[]>;
+  webhooks: Map<string, WebhookConfigInfo[]>;
   jobs: Map<string, JobInfo[]>;
   secretStores: Map<string, SecretStoresResult>;
   keda: Map<string, KedaResult>;
@@ -1017,6 +1020,7 @@ const state: AppState = {
   configmaps: new Map(),
   serviceAccounts: new Map(),
   pdbs: new Map(),
+  webhooks: new Map(),
   jobs: new Map(),
   secretStores: new Map(),
   keda: new Map(),
@@ -1910,6 +1914,7 @@ const TAB_GROUPS: { id: string; label: string; tabs: { id: TabId; label: string 
       { id: "nodes", label: "Nodes" },
       { id: "namespaces", label: "Namespaces" },
       { id: "nap", label: "NAP" },
+      { id: "webhooks", label: "Webhooks" },
       { id: "events", label: "Events" },
     ],
   },
@@ -2235,6 +2240,9 @@ async function fetchTabDataForContext(tab: TabId, ctx: string): Promise<void> {
     case "pdbs":
       state.pdbs.set(ctx, await api.getPdbs(ctx));
       break;
+    case "webhooks":
+      state.webhooks.set(ctx, await api.getWebhooks(ctx));
+      break;
     case "jobs":
     case "cronjobs":
       state.jobs.set(ctx, await joinRead(`jobs:${ctx}`, () => api.getJobs(ctx)));
@@ -2302,6 +2310,8 @@ function tabHasDataForContext(tab: TabId, ctx: string): boolean {
       return state.serviceAccounts.has(ctx);
     case "pdbs":
       return state.pdbs.has(ctx);
+    case "webhooks":
+      return state.webhooks.has(ctx);
     case "jobs":
     case "cronjobs":
       return state.jobs.has(ctx);
@@ -2623,6 +2633,7 @@ const TAB_PALETTE_INFO: Record<TabId, { hint: string; aliases: string[] }> = {
   secretstores: { hint: "Where ExternalSecrets read from", aliases: ["clustersecretstore", "store", "eso", "keyvault", "vault", "provider"] },
   serviceaccounts: { hint: "Workload identity and pull secrets", aliases: ["sa", "identity", "workload identity", "imagepullsecrets", "rbac"] },
   pdbs: { hint: "Pod disruption budgets, and what blocks a drain", aliases: ["poddisruptionbudget", "disruption", "drain", "eviction", "budget"] },
+  webhooks: { hint: "Admission webhooks, and the ones the API server cannot reach", aliases: ["webhook", "admission", "mutating", "validating", "mutatingwebhookconfiguration", "validatingwebhookconfiguration"] },
   jobs: { hint: "Jobs: completions, failures, and the CronJob that made each", aliases: ["job", "batch", "run"] },
   cronjobs: { hint: "CronJobs: schedules, last runs and successes, suspended ones", aliases: ["cronjob", "cron", "schedule", "scheduled"] },
   cost: { hint: "Billing — not wired up yet", aliases: ["billing", "spend"] },
@@ -2753,6 +2764,10 @@ function tabProblemCount(tab: TabId): { count: number; loaded: number; total: nu
     case "pdbs":
       r = across(state.pdbs, (list) => n(list, (x) => !pdbIsHealthy(x)));
       label = "blocking evictions";
+      break;
+    case "webhooks":
+      r = across(state.webhooks, (list) => n(list, (x) => !x.healthy));
+      label = "failing";
       break;
     case "jobs":
       r = across(state.jobs, (list) => n(list, jobNeedsAttention));
@@ -6272,6 +6287,7 @@ function setMetricsRange(minutes: number) {
   diagnoseServiceAccount,
   diagnoseConfig,
   diagnosePv,
+  diagnoseWebhook,
   confirmDiagnose,
   closeClaudeDiagnose,
   toggleDiagnosePayload,
@@ -7484,6 +7500,8 @@ function renderClaudeDiagnosePanel(): string {
                   ? "Policy, limits and conditions, every NodeClaim with the state of its node, the events on them, the pods Karpenter could not place on this pool and why, its node class, and its manifest."
                   : d.kind === "ExternalSecret"
                   ? "Its store, target, policies, refresh and conditions, what it maps from the provider, its store with how it signs in and whether it is ready, the Secrets and ServiceAccount the store signs in with (checked by key name, never value), the target Secret's type, key names and owner (never its values), ESO's controller and its log lines about it, its events, and its manifest."
+                  : isWebhookKind(d.kind)
+                  ? "Each webhook's target, failurePolicy, timeout, rules, selectors and caBundle (its certificates' count and expiry), and whether it is called for its own pods or kube-system's; each Service it calls with its port, ready endpoints, the pods behind it and their readiness, the events of those not ready and error lines from their logs; the cert-manager Certificate its caBundle is injected from; Warning events anywhere that name its webhooks; and its manifest with caBundles summarised."
                   : d.kind === "PersistentVolume"
                   ? "Its phase and how long it has been in it, size, access modes, reclaim policy, source and node affinity; the claim it is bound to and whether that claim still exists and names it back; its StorageClass and CSI driver; how many nodes can use it; its VolumeAttachments; the pods that mount its claim; its events; and its manifest."
                   : d.kind === "ConfigMap" || d.kind === "Secret"
@@ -7829,6 +7847,8 @@ function renderTabContentBody(): string {
       return renderServiceAccounts();
     case "pdbs":
       return renderPdbs();
+    case "webhooks":
+      return renderWebhooks();
     case "jobs":
       return renderJobs();
     case "cronjobs":
@@ -9029,6 +9049,10 @@ function diagnoseExternalSecret(ctx: string, namespace: string, name: string) {
 
 function diagnosePv(ctx: string, name: string) {
   startDiagnosis(ctx, "PersistentVolume", "", name, "", () => api.aiBuildPvDiagnosis(ctx, name));
+}
+
+function diagnoseWebhook(ctx: string, kind: string, name: string) {
+  startDiagnosis(ctx, kind, "", name, "", () => api.aiBuildWebhookDiagnosis(ctx, kind, name));
 }
 
 function diagnoseConfig(ctx: string, kind: string, namespace: string, name: string) {
@@ -12789,6 +12813,8 @@ const PANEL_LINKABLE: Record<string, string> = {
   PersistentVolumeClaim: "",
   PersistentVolume: "",
   Namespace: "",
+  MutatingWebhookConfiguration: "admissionregistration.k8s.io",
+  ValidatingWebhookConfiguration: "admissionregistration.k8s.io",
   Ingress: "networking.k8s.io",
   GatewayClass: "gateway.networking.k8s.io",
   Gateway: "gateway.networking.k8s.io",
@@ -14591,6 +14617,75 @@ function renderPdbs(): string {
   });
 }
 
+/** The admission webhook configuration kinds. */
+function isWebhookKind(kind: string): kind is WebhookKind {
+  return kind === "MutatingWebhookConfiguration" || kind === "ValidatingWebhookConfiguration";
+}
+
+/** `Mutating` or `Validating`, as the Kind column shows it. */
+function webhookKindLabel(kind: string): string {
+  return kind.replace(/WebhookConfiguration$/, "");
+}
+
+/** What a failing configuration does to the requests it matches. */
+function webhookStatus(c: WebhookConfigInfo): string {
+  if (c.healthy) return c.webhooks.length ? "Reachable" : "No webhooks";
+  return c.blocking ? "Rejecting requests" : "Skipped (Ignore)";
+}
+
+/** `3 Fail · 1 Ignore`. */
+function webhookPolicies(c: WebhookConfigInfo): string {
+  const fail = c.webhooks.filter((w) => w.failure_policy === "Fail").length;
+  const ignore = c.webhooks.length - fail;
+  return [fail ? `${fail} Fail` : "", ignore ? `${ignore} Ignore` : ""].filter(Boolean).join(" · ") || "—";
+}
+
+/** The distinct Services or URLs a configuration's webhooks call. */
+function webhookTargets(c: WebhookConfigInfo): string[] {
+  return [...new Set(c.webhooks.map((w) => (w.service_name ? `${w.service_namespace}/${w.service_name}` : w.target)))];
+}
+
+function renderWebhooks(): string {
+  const ctxs = selectedContextsList();
+  const multi = ctxs.length > 1;
+  type Row = { ctx: string; c: WebhookConfigInfo };
+  const allRows: Row[] = ctxs.flatMap((ctx) => (state.webhooks.get(ctx) ?? []).map((c) => ({ ctx, c })));
+  if (allRows.length === 0 && !state.tabLoading) return `<div class="text-sm text-ink-muted">No admission webhook configurations found.</div>`;
+  const rows = state.unhealthyOnly.webhooks ? allRows.filter((r) => !r.c.healthy) : allRows;
+  const columns: ColumnDef<Row>[] = [
+    ...(multi ? [{ key: "cluster", label: "Cluster", value: (r: Row) => r.ctx, filter: "enum" as const }] : []),
+    { key: "kind", label: "Kind", value: (r) => webhookKindLabel(r.c.kind), filter: "enum" },
+    { key: "name", label: "Name", value: (r) => r.c.name, filter: "string" },
+    { key: "webhooks", label: "Webhooks", value: (r) => r.c.webhooks.length, filter: "number" },
+    { key: "policy", label: "Failure policy", value: (r) => webhookPolicies(r.c), filter: "string" },
+    { key: "calls", label: "Calls", value: (r) => webhookTargets(r.c).join(", "), filter: "string" },
+    { key: "status", label: "Status", value: (r) => webhookStatus(r.c), filter: "enum" },
+    resourceAgeColumn((r) => r.c),
+  ];
+  return resourceTable({
+    tab: "webhooks",
+    noun: "webhook configurations",
+    allRows,
+    rows,
+    columns,
+    keyOf: (r) => `${r.ctx}:${r.c.kind}:${r.c.name}`,
+    health: { healthy: (r) => r.c.healthy, unhealthyLabel: "failing", statusText: (r) => r.c.problem ?? webhookStatus(r.c) },
+    renderRow: ({ ctx, c }) => `
+      <tr${diagnoseAttrs({ what: "webhook", ctx, kind: c.kind, namespace: "", name: c.name, container: "" })}>
+        ${rowCheckboxCell("webhooks", `${ctx}:${c.kind}:${c.name}`)}
+        <td title="${esc(c.problem ?? webhookStatus(c))}">${statusDot(c.healthy)}</td>
+        ${multi ? resourceClusterCell("webhooks", ctx) : ""}
+        <td class="text-ink-secondary">${esc(webhookKindLabel(c.kind))}</td>
+        ${resourceNameCell(ctx, c.kind, "", c.name)}
+        <td class="tabular">${c.webhooks.length}</td>
+        <td class="tabular text-ink-secondary">${esc(webhookPolicies(c))}</td>
+        <td class="truncate font-mono text-xs text-ink-secondary" title="${esc(webhookTargets(c).join("\n"))}">${esc(webhookTargets(c).join(", ")) || '<span class="text-ink-muted">—</span>'}</td>
+        <td class="truncate ${c.healthy ? "" : "text-status-critical"}" title="${esc(c.problem ?? "")}">${esc(webhookStatus(c))}</td>
+        ${resourceAgeCell(c)}
+      </tr>`,
+  });
+}
+
 /**
  * A failed Job that no CronJob made: what the Jobs badge counts. A CronJob's
  * failed runs stay red in the Jobs table, but are counted once, as their
@@ -14896,6 +14991,8 @@ const RESOURCE_KIND_TAB: Record<ResourceKind, TabId> = {
   ConfigMap: "configmaps",
   ServiceAccount: "serviceaccounts",
   PodDisruptionBudget: "pdbs",
+  MutatingWebhookConfiguration: "webhooks",
+  ValidatingWebhookConfiguration: "webhooks",
   Job: "jobs",
   CronJob: "cronjobs",
   SecretStore: "secretstores",
@@ -15336,6 +15433,43 @@ function renderResourceOverview(rd: ResourceDetailState): string {
     if (p.reason) rows.push(overviewRow("Condition", `${esc(p.reason)}${p.message ? ` <span class="text-xs text-ink-muted">· ${esc(p.message)}</span>` : ""}`));
     rows.push(overviewRow("Created", created(p)));
     return `${banner}<div>${rows.join("")}</div>`;
+  } else if (isWebhookKind(kind)) {
+    const c = state.webhooks.get(ctx)?.find((x) => x.kind === kind && x.name === name);
+    if (!c) return gone;
+    const banner = c.problem
+      ? `<div class="mb-3 rounded-md border border-status-critical/40 bg-status-critical/10 p-3 text-sm text-status-critical">${esc(c.problem)} — ${
+          c.blocking ? "under failurePolicy Fail the API server rejects every request it matches." : "under failurePolicy Ignore what it matches is admitted without the check."
+        }</div>`
+      : "";
+    rows.push(overviewRow("Kind", esc(kind)));
+    rows.push(overviewRow("Webhooks", `<span class="tabular">${c.webhooks.length}</span> <span class="text-xs text-ink-muted">· ${esc(webhookPolicies(c))}</span>`));
+    rows.push(overviewRow("Created", created(c)));
+    const hooks = c.webhooks
+      .map((w) => {
+        const target = w.service_name
+          ? `${link(`${w.service_namespace}/${w.service_name}`, "Service", w.service_namespace, w.service_name)}<span class="font-mono text-xs text-ink-muted">:${w.port}${esc(w.target.slice(w.target.indexOf(":") + String(w.port).length + 1))}</span>`
+          : `<span class="font-mono text-xs">${esc(w.target)}</span>`;
+        const endpoints = w.ready_endpoints === null ? "" : ` <span class="text-xs ${w.ready_endpoints === 0 ? "text-status-critical" : "text-ink-muted"}">· ${w.ready_endpoints} ready endpoint${w.ready_endpoints === 1 ? "" : "s"}</span>`;
+        const expiry = certExpiry(w.ca_expires_at);
+        const ca = w.ca_certificates
+          ? `${w.ca_certificates} certificate${w.ca_certificates === 1 ? "" : "s"}${w.ca_expires_at ? ` <span class="text-xs ${expiry.tone}" title="${esc(exactTime(w.ca_expires_at).replace("\n", " · "))}">· ${esc(expiry.text)}</span>` : ""}`
+          : `<span class="${w.service_name ? "text-status-critical" : "text-ink-muted"}">none</span>`;
+        return `<div class="rounded-md border border-gridline p-3">
+          <div class="flex items-center gap-2 text-sm font-medium" title="${esc(w.problem ?? "Reachable")}">${statusDot(w.healthy)}<span class="font-mono">${esc(w.name)}</span></div>
+          ${w.problem ? `<div class="mt-1 text-sm text-status-critical">${esc(w.problem)}</div>` : ""}
+          <div class="mt-2">
+            ${overviewRow("Calls", `${target}${endpoints}`)}
+            ${overviewRow("On failure", `${esc(w.failure_policy)} <span class="text-xs text-ink-muted">· timeout ${w.timeout_seconds}s · side effects ${esc(w.side_effects)}${w.reinvocation_policy ? ` · reinvocation ${esc(w.reinvocation_policy)}` : ""}</span>`)}
+            ${overviewRow("Rules", overviewChips(w.rules))}
+            ${overviewRow("Namespaces", w.namespace_selector ? `<span class="font-mono text-xs">${esc(w.namespace_selector)}</span>` : '<span class="text-ink-muted">all</span>')}
+            ${overviewRow("Objects", w.object_selector ? `<span class="font-mono text-xs">${esc(w.object_selector)}</span>` : '<span class="text-ink-muted">all</span>')}
+            ${w.match_conditions.length ? overviewRow("Match conditions", overviewChips(w.match_conditions)) : ""}
+            ${overviewRow("CA bundle", ca)}
+          </div>
+        </div>`;
+      })
+      .join("");
+    return `${banner}<div>${rows.join("")}</div>${c.webhooks.length ? overviewSection(`Webhooks (${c.webhooks.length})`, hooks) : ""}`;
   } else if (kind === "Job" || kind === "CronJob") {
     const j = state.jobs.get(ctx)?.find((x) => x.kind === kind && x.namespace === namespace && x.name === name);
     if (!j) return gone;
@@ -15641,6 +15775,8 @@ function renderResourceDetailPanel(): string {
                     ? claudeDiagnoseButton(`window.__app.diagnosePdb(${jsArg(rd.ctx)},${jsArg(rd.namespace)},${jsArg(rd.name)})`, "disruption budget")
                     : rd.kind === "PersistentVolume"
                     ? claudeDiagnoseButton(`window.__app.diagnosePv(${jsArg(rd.ctx)},${jsArg(rd.name)})`, "volume")
+                    : isWebhookKind(rd.kind)
+                    ? claudeDiagnoseButton(`window.__app.diagnoseWebhook(${jsArg(rd.ctx)},${jsArg(rd.kind)},${jsArg(rd.name)})`, "webhook configuration")
                     : rd.kind === "ConfigMap"
                     ? claudeDiagnoseButton(`window.__app.diagnoseConfig(${jsArg(rd.ctx)},'ConfigMap',${jsArg(rd.namespace)},${jsArg(rd.name)})`, "config map")
                     : rd.kind === "ServiceAccount"
@@ -17127,6 +17263,9 @@ function runDiagnosis(s: DiagnoseSubject): boolean {
       return true;
     case "pv":
       diagnosePv(ctx, name);
+      return true;
+    case "webhook":
+      diagnoseWebhook(ctx, s.kind || "ValidatingWebhookConfiguration", name);
       return true;
     case "job":
       diagnoseJob(ctx, s.kind || "Job", ns, name);

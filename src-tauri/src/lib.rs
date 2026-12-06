@@ -22,6 +22,7 @@ mod resources;
 mod retry;
 mod secrets;
 mod service_accounts;
+mod webhooks;
 mod workload_detail;
 mod x509;
 
@@ -173,6 +174,7 @@ pub fn run() {
             commands::get_object_events,
             commands::get_service_accounts,
             commands::get_pdbs,
+            commands::get_webhooks,
             commands::get_jobs,
             commands::get_secret_stores,
             commands::get_configmap_data,
@@ -212,6 +214,7 @@ pub fn run() {
             commands::ai_build_service_account_diagnosis,
             commands::ai_build_config_diagnosis,
             commands::ai_build_pv_diagnosis,
+            commands::ai_build_webhook_diagnosis,
             commands::ai_diagnose,
             commands::kubeconfig_path,
             commands::get_write_enabled,

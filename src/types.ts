@@ -790,6 +790,7 @@ export type TabId =
   | "pdbs"
   | "jobs"
   | "cronjobs"
+  | "webhooks"
   | "cost";
 
 /** Azure Node Auto Provisioning (managed Karpenter). `installed: false` means the CRDs aren't registered, i.e. NAP is off for this cluster. */
@@ -1121,7 +1122,11 @@ export type ResourceKind =
   | "SecretStore"
   | "ClusterSecretStore"
   | "Event"
+  | WebhookKind
   | GatewayApiKind;
+
+/** The admission webhook configuration kinds. */
+export type WebhookKind = "MutatingWebhookConfiguration" | "ValidatingWebhookConfiguration";
 
 /** The Gateway API kinds with a panel: the class, the Gateway, and the route kinds. */
 export type GatewayApiKind = "GatewayClass" | "Gateway" | RouteKind;
@@ -1175,6 +1180,48 @@ export interface JobInfo {
   last_successful_time: string | null;
   /** A CronJob's Jobs, newest first. */
   jobs: string[];
+  age_days: number;
+  age_seconds: number;
+  created_at: string | null;
+}
+
+/** One webhook of a configuration, and whether the API server can reach it. Mirrors `WebhookInfo` in models.rs. */
+export interface WebhookInfo {
+  name: string;
+  /** `ns/name:port/path` for a Service, or the URL. */
+  target: string;
+  /** Empty for a URL. */
+  service_namespace: string;
+  service_name: string;
+  port: number;
+  /** `Fail` (the default) or `Ignore`. */
+  failure_policy: string;
+  timeout_seconds: number;
+  side_effects: string;
+  match_policy: string;
+  /** Empty for a validating webhook. */
+  reinvocation_policy: string;
+  rules: string[];
+  namespace_selector: string;
+  object_selector: string;
+  match_conditions: string[];
+  ca_certificates: number;
+  ca_expires_at: string | null;
+  /** Ready endpoints behind its Service's port; null for a URL or when unknown. */
+  ready_endpoints: number | null;
+  healthy: boolean;
+  problem: string | null;
+}
+
+/** A Mutating or ValidatingWebhookConfiguration. Mirrors `WebhookConfigInfo` in models.rs. */
+export interface WebhookConfigInfo {
+  kind: WebhookKind;
+  name: string;
+  webhooks: WebhookInfo[];
+  healthy: boolean;
+  problem: string | null;
+  /** A failing webhook has failurePolicy Fail: what it matches is rejected. */
+  blocking: boolean;
   age_days: number;
   age_seconds: number;
   created_at: string | null;
