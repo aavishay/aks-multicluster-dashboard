@@ -730,6 +730,11 @@ pub async fn ai_build_pv_diagnosis(context_name: String, name: String) -> Result
 }
 
 #[tauri::command]
+pub async fn ai_build_cluster_diagnosis(context_name: String) -> Result<ClaudeDiagnosisPayload, String> {
+    with_retry(&context_name, || claude::build_cluster_diagnosis_payload(&context_name)).await
+}
+
+#[tauri::command]
 pub async fn ai_build_webhook_diagnosis(context_name: String, kind: String, name: String) -> Result<ClaudeDiagnosisPayload, String> {
     with_retry(&context_name, || claude::build_webhook_diagnosis_payload(&context_name, &kind, &name)).await
 }

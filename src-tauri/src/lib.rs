@@ -1,5 +1,6 @@
 mod ai;
 mod claude;
+mod cluster_diagnosis;
 mod commands;
 mod config_diagnosis;
 mod exec;
@@ -215,6 +216,7 @@ pub fn run() {
             commands::ai_build_config_diagnosis,
             commands::ai_build_pv_diagnosis,
             commands::ai_build_webhook_diagnosis,
+            commands::ai_build_cluster_diagnosis,
             commands::ai_diagnose,
             commands::kubeconfig_path,
             commands::get_write_enabled,

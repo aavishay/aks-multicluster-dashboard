@@ -297,6 +297,22 @@ The app gathers the status, events and manifest behind it, plus what that kind o
   Secret and key, checked by key name and never by value; the HPA it
   generated or the Jobs it ran; and whether KEDA itself is healthy.
 
+A whole cluster can be diagnosed too, from the Overview: **Diagnose** above a
+single cluster's tiles, or `⌘D` on a cluster's row when several are selected.
+That one is a triage — what is failing across the cluster, so you know which
+object to open next — read from the same lists the tabs show: nodes not Ready,
+cordoned, reporting a fault condition or near full; failing pods grouped by
+what they fail with (`CrashLoopBackOff`, `OOMKilled (exit 137)`,
+`Unschedulable`) and pods restarting often; workloads short of replicas; the
+last hour's Warning events grouped by reason, each with how many objects it hit
+and whether it is new this hour or has been going on for weeks; APIServices
+that are not available; admission webhooks failing the checks made on them
+(a webhook that calls a URL is not checked); PodDisruptionBudgets that allow no
+disruption, with whether an unready pod can still be evicted; ResourceQuotas nearly used up;
+namespaces stuck terminating; volume claims not bound; and NodePools not
+ready. It names a few objects per group and reads nothing from inside them,
+which keeps it to a couple of thousand tokens on a cluster of a thousand pods.
+
 It shows you exactly what will be sent, with a summary of what was redacted.
 Nothing leaves the machine until you confirm.
 
