@@ -6979,7 +6979,7 @@ fn render_pv_nodes(nodes: &Option<Result<(usize, usize, usize), String>>) -> Str
 /// Each webhook: what it calls, when and how it fails, and whether a
 /// failure would lock out its own pods or kube-system's.
 fn render_webhooks(d: &crate::webhooks::WebhookDiagnostics, now: chrono::DateTime<chrono::Utc>) -> String {
-    use crate::webhooks::{admits_pod_creation, selects};
+    use crate::webhooks::{admits_pod_creation, has_match_conditions, picks_everything, selects};
     if d.config.webhooks.is_empty() {
         return "(the configuration holds no webhook: it calls nothing)".to_string();
     }
@@ -6999,14 +6999,20 @@ fn render_webhooks(d: &crate::webhooks::WebhookDiagnostics, now: chrono::DateTim
             format!("  calls Service {}", info.target)
         });
         lines.push(format!("  rules: {}", if info.rules.is_empty() { "none — it is never called".to_string() } else { info.rules.join("; ") }));
-        let mut selectors = vec![
+        let selectors = [
             format!("namespaceSelector: {}", if info.namespace_selector.is_empty() { "every namespace" } else { &info.namespace_selector }),
             format!("objectSelector: {}", if info.object_selector.is_empty() { "every object" } else { &info.object_selector }),
         ];
-        if !info.match_conditions.is_empty() {
-            selectors.push(format!("matchConditions: {} (CEL, not evaluated here)", info.match_conditions.join(", ")));
-        }
         lines.push(format!("  {}", selectors.join("; ")));
+        if !info.match_conditions.is_empty() {
+            lines.push("  matchConditions (CEL, not evaluated here; all must be true for it to be called):".to_string());
+            for c in &info.match_conditions {
+                // An expression is often several lines of CEL: one line, capped.
+                let flat = c.expression.split_whitespace().collect::<Vec<_>>().join(" ");
+                let flat = if flat.chars().count() > 300 { format!("{}…", flat.chars().take(300).collect::<String>()) } else { flat };
+                lines.push(format!("    {}: {flat}", c.name));
+            }
+        }
         let expired = info.ca_expires_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).is_some_and(|t| t < now);
         lines.push(match (info.ca_certificates, info.ca_expires_at.as_deref()) {
             (0, _) if info.service_name.is_empty() => "  caBundle: none (the API server's own trust roots verify the URL)".to_string(),
@@ -7024,22 +7030,37 @@ fn render_webhooks(d: &crate::webhooks::WebhookDiagnostics, now: chrono::DateTim
             lines.push(format!("  FAILING: {p} — {effect}"));
         }
         if info.failure_policy == "Fail" && admits_pod_creation(raw) {
+            // What the selectors alone say: CEL matchConditions are not
+            // evaluated, and one can still exclude these pods.
+            let hedge = if has_match_conditions(raw) { ", unless its matchConditions exclude them (not evaluated here)" } else { "" };
             let backend = d.backends.iter().find(|b| b.namespace == info.service_namespace && b.name == info.service_name);
             if let Some(b) = backend {
                 let selector: std::collections::BTreeMap<String, String> = b.backend.service.as_ref().ok().and_then(|s| s.spec.as_ref()).and_then(|s| s.selector.clone()).unwrap_or_default();
-                let own_pod = b.pods.as_ref().ok().and_then(|pods| pods.iter().find(|p| !selector.is_empty() && k8s::selector_terms_met(&selector, p.metadata.labels.as_ref()) == selector.len()));
-                if let (Ok(labels), Some(pod)) = (&b.namespace_labels, own_pod) {
-                    if selects(raw, labels, pod.metadata.labels.as_ref()) {
+                if let (Ok(ns_labels), Ok(pods), false) = (&b.namespace_labels, &b.pods, selector.is_empty()) {
+                    let own: Vec<&k8s_openapi::api::core::v1::Pod> = pods.iter().filter(|p| k8s::selector_terms_met(&selector, p.metadata.labels.as_ref()) == selector.len()).collect();
+                    // Any of them, not the first: an objectSelector can leave
+                    // one out and pick another.
+                    if own.iter().any(|p| selects(raw, ns_labels, p.metadata.labels.as_ref())) {
                         lines.push(format!(
-                            "  IT IS CALLED FOR ITS OWN PODS in {}: once they are all gone, nothing can recreate them — admitting them needs this webhook to answer",
+                            "  IT IS CALLED FOR ITS OWN PODS in {}{hedge}: once they are all gone, nothing can recreate them — admitting them needs this webhook to answer",
+                            b.namespace
+                        ));
+                    } else if own.is_empty() && selects(raw, ns_labels, Some(&selector)) {
+                        // None left to look at — which is the deadlock, if it
+                        // picks them. A pod its Service would route to carries
+                        // at least the Service's selector labels, so judge by those.
+                        lines.push(format!(
+                            "  IT IS CALLED FOR ITS OWN PODS in {}{hedge}, judged by its Service's selector — and none exist now: nothing can recreate them while admitting them needs this webhook to answer",
                             b.namespace
                         ));
                     }
                 }
             }
+            // Where the webhook runs does not matter: one hosted in
+            // kube-system still blocks every other system pod.
             if let Ok(labels) = &d.kube_system_labels {
-                if raw.object_selector.is_none() && selects(raw, labels, None) && info.service_namespace != "kube-system" {
-                    lines.push("  it is called for pods in kube-system: its outage stops system pods from being created too".to_string());
+                if picks_everything(raw.object_selector.as_ref()) && selects(raw, labels, None) {
+                    lines.push(format!("  it is called for pods in kube-system{hedge}: its outage stops system pods from being created too"));
                 }
             }
         }
@@ -7084,7 +7105,7 @@ fn render_webhook_backends(d: &crate::webhooks::WebhookDiagnostics) -> String {
 
 fn render_ca_injection(c: &Option<crate::webhooks::CaInjection>, now: chrono::DateTime<chrono::Utc>) -> String {
     let Some(c) = c else {
-        return "(no cert-manager injection annotation: whatever installed it set the caBundle, and nothing renews it)".to_string();
+        return "(no cert-manager injection annotation: whatever installed it set the caBundle, and what renews it, if anything — the webhook's own operator, another controller — is not known here)".to_string();
     };
     let mut lines = vec![c.source.clone()];
     match &c.certificate {
@@ -7110,8 +7131,38 @@ fn render_ca_injection(c: &Option<crate::webhooks::CaInjection>, now: chrono::Da
         None => {}
     }
     if let Some(read) = &c.secret {
-        let name = c.source.split_once(": ").map_or("", |(_, v)| v);
-        lines.push(render_tls_secret(name, read, &[], now));
+        lines.push(render_ca_secret(read, now));
+    }
+    lines.join("\n")
+}
+
+/// The Secret `inject-ca-from-secret` names, by what the cainjector reads
+/// from it: its `ca.crt`, and whether it allows direct injection.
+fn render_ca_secret(read: &Result<Option<crate::webhooks::CaSecret>, String>, now: chrono::DateTime<chrono::Utc>) -> String {
+    let s = match read {
+        Ok(Some(s)) => s,
+        Ok(None) => return "THE SECRET DOES NOT EXIST: the cainjector has nothing to inject".to_string(),
+        Err(e) => return format!("(Secret unavailable: {e})"),
+    };
+    let mut keys = s.keys.clone();
+    keys.sort();
+    let mut lines = vec![format!("Secret keys: {}", if keys.is_empty() { "none".to_string() } else { keys.join(", ") })];
+    if !s.keys.iter().any(|k| k == "ca.crt") {
+        lines.push("NO ca.crt KEY: the cainjector injects that key, so the caBundle gets nothing from this Secret".to_string());
+    } else if s.ca.is_empty() {
+        lines.push("ca.crt HOLDS NO CERTIFICATE that parses".to_string());
+    } else {
+        for c in s.ca.iter().take(3) {
+            let after = c.not_after.as_deref().unwrap_or("unknown");
+            let expired = c.not_after.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).is_some_and(|t| t < now);
+            lines.push(format!("ca.crt: {}{}, expires {after}{}", c.subject, if c.is_ca { " (a CA)" } else { "" }, if expired { " — EXPIRED" } else { "" }));
+        }
+        if s.ca.len() > 3 {
+            lines.push(format!("… and {} more in ca.crt", s.ca.len() - 3));
+        }
+    }
+    if !s.allow_direct_injection {
+        lines.push("NO cert-manager.io/allow-direct-injection: \"true\" ANNOTATION: the cainjector does not inject from a Secret without it".to_string());
     }
     lines.join("\n")
 }
@@ -12185,6 +12236,93 @@ no endpoints available for service \"example-metrics-victoria-metrics-operator\"
             secret: None,
         });
         assert_eq!(render_ca_injection(&failing, now), "cert-manager.io/inject-ca-from: hooks/hook-cert\nCertificate: READY FALSE (Issuing — issuer not ready)\nCertificate expires 2026-12-01T00:00:00Z");
+        // No annotation does not mean nothing renews it.
+        assert!(render_ca_injection(&None, now).contains("is not known here"));
+
+        // inject-ca-from-secret injects ca.crt: a CA-only Secret is fine, and
+        // the annotation it needs is checked.
+        use crate::webhooks::CaSecret;
+        let ca = crate::x509::parse_pem_bundle(crate::x509::tests::CA);
+        let from_secret = |secret: Result<Option<CaSecret>, String>| Some(CaInjection { source: "cert-manager.io/inject-ca-from-secret: hooks/hook-ca".into(), certificate: None, secret: Some(secret) });
+        let good = render_ca_injection(&from_secret(Ok(Some(CaSecret { keys: vec!["ca.crt".into()], ca: ca.clone(), allow_direct_injection: true }))), now);
+        assert!(good.contains("Secret keys: ca.crt\nca.crt: ") && !good.contains("NO ") && !good.contains("tls.key"), "{good}");
+        let refused = render_ca_injection(&from_secret(Ok(Some(CaSecret { keys: vec!["ca.crt".into()], ca, allow_direct_injection: false }))), now);
+        assert!(refused.contains("NO cert-manager.io/allow-direct-injection: \"true\" ANNOTATION"), "{refused}");
+        let tls_only = render_ca_injection(&from_secret(Ok(Some(CaSecret { keys: vec!["tls.key".into(), "tls.crt".into()], ca: Vec::new(), allow_direct_injection: true }))), now);
+        assert!(tls_only.contains("Secret keys: tls.crt, tls.key\nNO ca.crt KEY"), "{tls_only}");
+        assert!(render_ca_injection(&from_secret(Ok(None)), now).ends_with("THE SECRET DOES NOT EXIST: the cainjector has nothing to inject"));
+    }
+
+    #[test]
+    fn a_webhooks_self_admission_is_judged_on_every_pod_and_hedged_by_its_match_conditions() {
+        use crate::webhooks::{WebhookBackendRead, WebhookDiagnostics};
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-06T12:00:00Z").unwrap().with_timezone(&chrono::Utc);
+        let hook = |namespace: &str, extra: serde_json::Value| -> k8s_openapi::api::admissionregistration::v1::MutatingWebhook {
+            let mut base = serde_json::json!({
+                "name": "validate.example.io", "admissionReviewVersions": ["v1"], "sideEffects": "None",
+                "clientConfig": { "service": { "namespace": namespace, "name": "hook-svc" } },
+                "rules": [{ "operations": ["CREATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["pods"] }]
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                base.as_object_mut().unwrap().insert(k.clone(), v.clone());
+            }
+            serde_json::from_value(base).unwrap()
+        };
+        let pod = |name: &str, labels: serde_json::Value| -> k8s_openapi::api::core::v1::Pod {
+            serde_json::from_value(serde_json::json!({ "metadata": { "name": name, "namespace": "hooks", "labels": labels }, "spec": { "containers": [{ "name": "hook" }] } })).unwrap()
+        };
+        let labels = |name: &str| -> std::collections::BTreeMap<String, String> { [("kubernetes.io/metadata.name".to_string(), name.to_string())].into() };
+        let diagnose = |raw: k8s_openapi::api::admissionregistration::v1::MutatingWebhook, pods: Vec<k8s_openapi::api::core::v1::Pod>| -> String {
+            let namespace = raw.client_config.service.as_ref().unwrap().namespace.clone();
+            let service: k8s_openapi::api::core::v1::Service = serde_json::from_value(serde_json::json!({
+                "metadata": { "name": "hook-svc", "namespace": namespace }, "spec": { "ports": [{ "port": 443 }], "selector": { "app": "hook" } }
+            }))
+            .unwrap();
+            let backend = k8s::IngressBackend { name: "hook-svc".into(), service: Ok(service), slices: Ok(Vec::new()) };
+            let info = crate::webhooks::webhook_info(&raw, Some(&backend), now);
+            let d = WebhookDiagnostics {
+                config: crate::webhooks::config_info(crate::webhooks::VALIDATING, &Default::default(), vec![info]),
+                webhooks: vec![raw],
+                backends: vec![WebhookBackendRead {
+                    namespace: namespace.clone(),
+                    name: "hook-svc".into(),
+                    backend,
+                    pods: Ok(pods),
+                    namespace_labels: Ok(labels(&namespace)),
+                    unready_events: Vec::new(),
+                    logs: Vec::new(),
+                }],
+                kube_system_labels: Ok(labels("kube-system")),
+                ca_injection: None,
+                rejections: Ok(Vec::new()),
+                manifest: String::new(),
+            };
+            render_webhooks(&d, now)
+        };
+
+        // The first pod is left out by the objectSelector; the second is picked.
+        let by_object = hook("hooks", serde_json::json!({ "objectSelector": { "matchLabels": { "inject": "true" } } }));
+        let text = diagnose(by_object.clone(), vec![pod("hook-0", serde_json::json!({ "app": "hook" })), pod("hook-1", serde_json::json!({ "app": "hook", "inject": "true" }))]);
+        assert!(text.contains("IT IS CALLED FOR ITS OWN PODS in hooks: once they are all gone"), "{text}");
+        assert!(!diagnose(by_object, vec![pod("hook-0", serde_json::json!({ "app": "hook" }))]).contains("OWN PODS"));
+
+        // All its pods gone, which is the deadlock itself: judged by the Service's selector.
+        let text = diagnose(hook("hooks", serde_json::json!({})), vec![pod("other", serde_json::json!({ "app": "other" }))]);
+        assert!(text.contains("IT IS CALLED FOR ITS OWN PODS in hooks, judged by its Service's selector — and none exist now"), "{text}");
+
+        // A webhook running in kube-system still blocks the other system pods,
+        // and an empty objectSelector picks everything, like an absent one.
+        let text = diagnose(hook("kube-system", serde_json::json!({ "objectSelector": {} })), vec![pod("hook-0", serde_json::json!({ "app": "hook" }))]);
+        assert!(text.contains("it is called for pods in kube-system: its outage"), "{text}");
+
+        // A CEL condition is shown and makes each finding a "may".
+        let text = diagnose(
+            hook("hooks", serde_json::json!({ "matchConditions": [{ "name": "not-hooks", "expression": "request.namespace !=\n  'hooks'" }] })),
+            vec![pod("hook-0", serde_json::json!({ "app": "hook" }))],
+        );
+        assert!(text.contains("  matchConditions (CEL, not evaluated here; all must be true for it to be called):\n    not-hooks: request.namespace != 'hooks'"), "{text}");
+        assert!(text.contains("IT IS CALLED FOR ITS OWN PODS in hooks, unless its matchConditions exclude them (not evaluated here):"), "{text}");
+        assert!(text.contains("it is called for pods in kube-system, unless its matchConditions exclude them"), "{text}");
     }
 
     #[test]

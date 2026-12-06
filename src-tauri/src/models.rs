@@ -1591,6 +1591,13 @@ pub struct JobInfo {
     pub created_at: Option<String>,
 }
 
+/// A webhook's CEL matchCondition. Mirrors `WebhookMatchCondition` in types.ts.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct WebhookMatchCondition {
+    pub name: String,
+    pub expression: String,
+}
+
 /// One webhook of a Mutating or ValidatingWebhookConfiguration, and whether
 /// the API server can reach it. Mirrors `WebhookInfo` in types.ts.
 #[derive(Serialize, Clone, Debug, PartialEq, Default)]
@@ -1614,7 +1621,9 @@ pub struct WebhookInfo {
     /// As label selector queries; empty matches everything.
     pub namespace_selector: String,
     pub object_selector: String,
-    pub match_conditions: Vec<String>,
+    /// Its CEL matchConditions, each with its expression: they can exclude
+    /// what both selectors pick, and nothing here evaluates them.
+    pub match_conditions: Vec<WebhookMatchCondition>,
     /// How many certificates its caBundle holds, and when the last to
     /// expire does (RFC 3339).
     pub ca_certificates: usize,

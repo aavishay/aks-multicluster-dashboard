@@ -1185,6 +1185,11 @@ export interface JobInfo {
   created_at: string | null;
 }
 
+export interface WebhookMatchCondition {
+  name: string;
+  expression: string;
+}
+
 /** One webhook of a configuration, and whether the API server can reach it. Mirrors `WebhookInfo` in models.rs. */
 export interface WebhookInfo {
   name: string;
@@ -1204,7 +1209,8 @@ export interface WebhookInfo {
   rules: string[];
   namespace_selector: string;
   object_selector: string;
-  match_conditions: string[];
+  /** CEL matchConditions, which can exclude what both selectors pick; not evaluated by the app. */
+  match_conditions: WebhookMatchCondition[];
   ca_certificates: number;
   ca_expires_at: string | null;
   /** Ready endpoints behind its Service's port; null for a URL or when unknown. */
