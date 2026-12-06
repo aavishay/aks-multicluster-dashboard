@@ -15479,7 +15479,16 @@ function renderResourceOverview(rd: ResourceDetailState): string {
             ${overviewRow("Rules", overviewChips(w.rules))}
             ${overviewRow("Namespaces", w.namespace_selector ? `<span class="font-mono text-xs">${esc(w.namespace_selector)}</span>` : '<span class="text-ink-muted">all</span>')}
             ${overviewRow("Objects", w.object_selector ? `<span class="font-mono text-xs">${esc(w.object_selector)}</span>` : '<span class="text-ink-muted">all</span>')}
-            ${w.match_conditions.length ? overviewRow("Match conditions", overviewChips(w.match_conditions)) : ""}
+            ${
+              w.match_conditions.length
+                ? overviewRow(
+                    "Match conditions",
+                    `<div class="flex flex-col gap-1">${w.match_conditions
+                      .map((c) => `<div class="text-xs"><span class="font-medium">${esc(c.name)}</span> <span class="font-mono text-ink-muted whitespace-pre-wrap break-words">${esc(c.expression)}</span></div>`)
+                      .join("")}</div>`,
+                  )
+                : ""
+            }
             ${overviewRow("CA bundle", ca)}
           </div>
         </div>`;

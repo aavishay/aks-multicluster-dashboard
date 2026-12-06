@@ -15,10 +15,10 @@
 
 use crate::k8s::{self, age_days, age_seconds, created_at};
 use crate::kubeconfig::client_for_context;
-use crate::models::{EventInfo, WebhookConfigInfo, WebhookInfo};
+use crate::models::{EventInfo, WebhookConfigInfo, WebhookInfo, WebhookMatchCondition};
 use k8s_openapi::api::admissionregistration::v1::{MutatingWebhook, MutatingWebhookConfiguration, RuleWithOperations, ValidatingWebhookConfiguration};
 use k8s_openapi::api::core::v1::{Event, Namespace, Pod};
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
 use kube::api::{Api, ApiResource, DynamicObject, ListParams, LogParams};
 use kube::ResourceExt;
 use std::collections::BTreeMap;
@@ -61,10 +61,29 @@ fn rule_text(r: &RuleWithOperations) -> String {
     text
 }
 
-/// Whether a webhook is called when a pod is created.
+/// Whether a webhook is called when a pod is created: a rule for CREATE on
+/// core `v1` pods whose scope admits namespaced objects.
 pub(crate) fn admits_pod_creation(w: &MutatingWebhook) -> bool {
     let has = |v: &Option<Vec<String>>, want: &[&str]| v.iter().flatten().any(|x| want.contains(&x.as_str()));
-    w.rules.iter().flatten().any(|r| has(&r.operations, &["*", "CREATE"]) && has(&r.resources, &["*", "*/*", "pods"]) && has(&r.api_groups, &["*", ""]))
+    w.rules.iter().flatten().any(|r| {
+        has(&r.operations, &["*", "CREATE"])
+            && has(&r.api_groups, &["*", ""])
+            && has(&r.api_versions, &["*", "v1"])
+            && has(&r.resources, &["*", "*/*", "pods"])
+            // Pods are namespaced: a rule scoped to cluster-scoped objects never sees one.
+            && r.scope.as_deref().is_none_or(|s| s != "Cluster")
+    })
+}
+
+/// Whether a selector picks every object: absent, or `{}`.
+pub(crate) fn picks_everything(s: Option<&LabelSelector>) -> bool {
+    s.is_none_or(|s| s.match_labels.as_ref().is_none_or(|m| m.is_empty()) && s.match_expressions.as_ref().is_none_or(|e| e.is_empty()))
+}
+
+/// Whether a webhook has CEL matchConditions, which can exclude what its
+/// selectors pick and which nothing here evaluates.
+pub(crate) fn has_match_conditions(w: &MutatingWebhook) -> bool {
+    w.match_conditions.as_ref().is_some_and(|c| !c.is_empty())
 }
 
 /// Whether the webhook's selectors pick an object with these labels in a
@@ -158,7 +177,7 @@ pub(crate) fn webhook_info(w: &MutatingWebhook, backend: Option<&k8s::IngressBac
         rules: w.rules.iter().flatten().map(rule_text).collect(),
         namespace_selector: w.namespace_selector.as_ref().map(k8s::label_selector_query).unwrap_or_default(),
         object_selector: w.object_selector.as_ref().map(k8s::label_selector_query).unwrap_or_default(),
-        match_conditions: w.match_conditions.iter().flatten().map(|c| c.name.clone()).collect(),
+        match_conditions: w.match_conditions.iter().flatten().map(|c| WebhookMatchCondition { name: c.name.clone(), expression: c.expression.clone() }).collect(),
         ca_certificates,
         ca_expires_at,
         ready_endpoints: ready,
@@ -242,8 +261,30 @@ pub struct CaInjection {
     pub source: String,
     /// The Certificate's status, for `inject-ca-from`.
     pub certificate: Option<Result<Option<serde_json::Value>, String>>,
-    /// The Secret by its keys and certificate, for `inject-ca-from-secret`.
-    pub secret: Option<Result<k8s::IngressTlsSecret, String>>,
+    /// The Secret, for `inject-ca-from-secret`; `Ok(None)` when it does not exist.
+    pub secret: Option<Result<Option<CaSecret>, String>>,
+}
+
+/// The Secret `inject-ca-from-secret` names, by what the cainjector reads
+/// from it — never a value.
+pub struct CaSecret {
+    pub keys: Vec<String>,
+    /// The certificates in its `ca.crt`, which is what is injected: not
+    /// `tls.crt`, and it needs no `tls.key`.
+    pub ca: Vec<crate::x509::CertificateInfo>,
+    /// `cert-manager.io/allow-direct-injection: "true"`, without which the
+    /// cainjector does not inject from it.
+    pub allow_direct_injection: bool,
+}
+
+const ALLOW_DIRECT_INJECTION: &str = "cert-manager.io/allow-direct-injection";
+
+pub(crate) fn ca_secret_of(s: &k8s_openapi::api::core::v1::Secret) -> CaSecret {
+    CaSecret {
+        keys: s.data.iter().flatten().map(|(k, _)| k.clone()).collect(),
+        ca: s.data.as_ref().and_then(|d| d.get("ca.crt")).and_then(|v| std::str::from_utf8(&v.0).ok()).map(crate::x509::parse_pem_bundle).unwrap_or_default(),
+        allow_direct_injection: s.metadata.annotations.as_ref().and_then(|a| a.get(ALLOW_DIRECT_INJECTION)).is_some_and(|v| v == "true"),
+    }
 }
 
 /// Everything a webhook configuration's diagnosis reads. Only the
@@ -341,7 +382,12 @@ async fn read_ca_injection(client: &kube::Client, annotations: &BTreeMap<String,
     }
     let from = annotations.get(INJECT_FROM_SECRET)?;
     let (ns, name) = from.split_once('/').unwrap_or(("", from));
-    Some(CaInjection { source: format!("{INJECT_FROM_SECRET}: {from}"), certificate: None, secret: Some(k8s::read_tls_secret(client, ns, name).await) })
+    let secret = Api::<k8s_openapi::api::core::v1::Secret>::namespaced(client.clone(), ns)
+        .get_opt(name)
+        .await
+        .map(|s| s.as_ref().map(ca_secret_of))
+        .map_err(|e| format!("Failed to read Secret '{from}': {e}"));
+    Some(CaInjection { source: format!("{INJECT_FROM_SECRET}: {from}"), certificate: None, secret: Some(secret) })
 }
 
 /// The configuration as YAML, each caBundle replaced by what it holds: a
@@ -506,6 +552,48 @@ mod tests {
         assert!(!selects(&by_object, &ns, Some(&pod)));
         let deployments = webhook(serde_json::json!({ "rules": [{ "operations": ["*"], "apiGroups": ["apps"], "apiVersions": ["v1"], "resources": ["deployments"] }] }));
         assert!(!admits_pod_creation(&deployments));
+    }
+
+    #[test]
+    fn a_rule_admits_pod_creation_only_for_namespaced_core_v1_pods() {
+        let rule = |r: serde_json::Value| webhook(serde_json::json!({ "rules": [r] }));
+        // Pods are namespaced: a cluster-scoped rule never sees one.
+        assert!(!admits_pod_creation(&rule(serde_json::json!({ "operations": ["CREATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["*"], "scope": "Cluster" }))));
+        assert!(admits_pod_creation(&rule(serde_json::json!({ "operations": ["CREATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["*"], "scope": "Namespaced" }))));
+        assert!(admits_pod_creation(&rule(serde_json::json!({ "operations": ["CREATE"], "apiGroups": ["*"], "apiVersions": ["*"], "resources": ["*/*"], "scope": "*" }))));
+        // A version core pods are not served at.
+        assert!(!admits_pod_creation(&rule(serde_json::json!({ "operations": ["CREATE"], "apiGroups": [""], "apiVersions": ["v1beta1"], "resources": ["pods"] }))));
+        assert!(!admits_pod_creation(&rule(serde_json::json!({ "operations": ["UPDATE", "DELETE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["pods"] }))));
+    }
+
+    #[test]
+    fn an_empty_selector_picks_everything_and_match_conditions_keep_their_cel() {
+        assert!(picks_everything(None));
+        assert!(picks_everything(Some(&LabelSelector::default())));
+        assert!(picks_everything(Some(&LabelSelector { match_labels: Some(BTreeMap::new()), match_expressions: Some(Vec::new()) })));
+        assert!(!picks_everything(Some(&LabelSelector { match_labels: Some([("inject".to_string(), "true".to_string())].into()), match_expressions: None })));
+
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-06T12:00:00Z").unwrap().with_timezone(&chrono::Utc);
+        let w = webhook(serde_json::json!({ "matchConditions": [{ "name": "not-hooks", "expression": "request.namespace != 'hooks'" }] }));
+        assert!(has_match_conditions(&w));
+        assert!(!has_match_conditions(&webhook(serde_json::json!({}))));
+        let info = webhook_info(&w, None, now);
+        assert_eq!(info.match_conditions, vec![WebhookMatchCondition { name: "not-hooks".into(), expression: "request.namespace != 'hooks'".into() }]);
+    }
+
+    #[test]
+    fn a_ca_secret_is_read_by_its_ca_crt_and_whether_it_allows_injection() {
+        let pem = crate::x509::tests::CA;
+        let secret = |data: serde_json::Value, annotations: serde_json::Value| -> k8s_openapi::api::core::v1::Secret {
+            serde_json::from_value(serde_json::json!({ "metadata": { "name": "hook-ca", "annotations": annotations }, "data": data })).unwrap()
+        };
+        use base64::Engine;
+        let b64 = |t: &str| base64::engine::general_purpose::STANDARD.encode(t);
+        // A CA-only Secret: no tls.crt, no tls.key, and that is fine.
+        let ok = ca_secret_of(&secret(serde_json::json!({ "ca.crt": b64(pem) }), serde_json::json!({ "cert-manager.io/allow-direct-injection": "true" })));
+        assert_eq!((ok.keys.clone(), ok.ca.len(), ok.allow_direct_injection), (vec!["ca.crt".to_string()], 1, true));
+        let tls_only = ca_secret_of(&secret(serde_json::json!({ "tls.crt": b64(pem), "tls.key": b64("k") }), serde_json::json!({})));
+        assert!(tls_only.ca.is_empty() && !tls_only.allow_direct_injection);
     }
 
     /// Lists every webhook configuration and builds the diagnosis of each
