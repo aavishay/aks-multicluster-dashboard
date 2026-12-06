@@ -690,6 +690,11 @@ pub async fn ai_build_gateway_diagnosis(context_name: String, namespace: String,
 }
 
 #[tauri::command]
+pub async fn ai_build_gateway_class_diagnosis(context_name: String, name: String) -> Result<ClaudeDiagnosisPayload, String> {
+    with_retry(&context_name, || claude::build_gateway_class_diagnosis_payload(&context_name, &name)).await
+}
+
+#[tauri::command]
 pub async fn ai_build_route_diagnosis(context_name: String, kind: String, namespace: String, name: String) -> Result<ClaudeDiagnosisPayload, String> {
     with_retry(&context_name, || claude::build_route_diagnosis_payload(&context_name, &kind, &namespace, &name)).await
 }

@@ -201,6 +201,7 @@ pub fn run() {
             commands::ai_build_service_diagnosis,
             commands::ai_build_ingress_diagnosis,
             commands::ai_build_gateway_diagnosis,
+            commands::ai_build_gateway_class_diagnosis,
             commands::ai_build_route_diagnosis,
             commands::ai_build_namespace_diagnosis,
             commands::ai_build_pvc_diagnosis,

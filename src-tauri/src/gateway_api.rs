@@ -1338,6 +1338,215 @@ pub async fn get_route_diagnostics(context_name: &str, kind: &str, namespace: &s
 }
 
 
+// ---- GatewayClass diagnosis -------------------------------------------------
+
+/// The CRD whose annotations say which Gateway API release and channel the
+/// cluster's CRDs come from, which a controller's SupportedVersion checks.
+const GATEWAY_CLASS_CRD: &str = "gatewayclasses.gateway.networking.k8s.io";
+
+/// How much of a parameters object's YAML to keep.
+const PARAMETERS_MAX_LINES: usize = 150;
+
+/// What a class's `parametersRef` names, as read.
+#[derive(Debug, PartialEq)]
+pub enum ClassParametersRead {
+    /// The object as YAML, without managed fields or last-applied.
+    Found(String),
+    /// A ConfigMap or Secret, by its key names and sizes only.
+    Keys(String),
+    NotFound,
+    /// No API on the cluster serves its group and kind: its CRD is not installed.
+    NotServed,
+    /// A namespaced kind named without the namespace the API requires for one.
+    NoNamespace,
+    Failed(String),
+}
+
+/// A class's `parametersRef`, read.
+pub struct ClassParameters {
+    /// Empty for the core group.
+    pub group: String,
+    pub kind: String,
+    /// Empty when the reference gives none.
+    pub namespace: String,
+    pub name: String,
+    pub read: ClassParametersRead,
+}
+
+/// Everything a GatewayClass diagnosis reads. Only the class is required;
+/// each of the rest fails on its own and the payload says so.
+pub struct GatewayClassDiagnostics {
+    pub class: GatewayClassInfo,
+    pub manifest: String,
+    pub parameters: Option<ClassParameters>,
+    /// The release and channel of the cluster's Gateway API CRDs, from the
+    /// annotations on the GatewayClass CRD; `None` when it carries neither.
+    pub bundle: Result<Option<(String, String)>, String>,
+    /// The Gateways of this class, failing first.
+    pub gateways: Vec<GatewayInfo>,
+    /// Kinds that failed to list, which may leave the Gateways short.
+    pub read_error: Option<String>,
+    pub controllers: Result<Vec<k8s::IngressControllerWorkload>, String>,
+    pub controller_logs: Option<Result<(usize, Vec<String>), String>>,
+    pub events: Result<Vec<EventInfo>, String>,
+}
+
+/// A ConfigMap's or Secret's key names and sizes, its values dropped.
+fn key_sizes<'a>(keys: impl Iterator<Item = (&'a String, usize)>) -> String {
+    let keys: Vec<String> = keys.map(|(k, n)| format!("{k} ({n} bytes)")).collect();
+    if keys.is_empty() { "no keys".to_string() } else { format!("keys (values withheld): {}", keys.join(", ")) }
+}
+
+/// The object a class's `parametersRef` names. Its kind is found by
+/// discovery, which says whether it is namespaced; a ConfigMap or Secret
+/// is read for its key names only.
+async fn read_class_parameters(client: &kube::Client, group: &str, kind: &str, namespace: &str, name: &str) -> ClassParametersRead {
+    use k8s_openapi::api::core::v1::{ConfigMap, Secret};
+    use kube::discovery::Scope;
+    let need_ns = || if namespace.is_empty() { Err(ClassParametersRead::NoNamespace) } else { Ok(()) };
+    if group.is_empty() && (kind == "ConfigMap" || kind == "Secret") {
+        if let Err(r) = need_ns() {
+            return r;
+        }
+        let read = if kind == "ConfigMap" {
+            Api::<ConfigMap>::namespaced(client.clone(), namespace).get_opt(name).await.map(|o| {
+                o.map(|c| {
+                    let data = c.data.unwrap_or_default();
+                    let binary = c.binary_data.unwrap_or_default();
+                    key_sizes(data.iter().map(|(k, v)| (k, v.len())).chain(binary.iter().map(|(k, v)| (k, v.0.len()))))
+                })
+            })
+        } else {
+            Api::<Secret>::namespaced(client.clone(), namespace).get_opt(name).await.map(|o| o.map(|s| key_sizes(s.data.unwrap_or_default().iter().map(|(k, v)| (k, v.0.len())))))
+        };
+        return match read {
+            Ok(Some(text)) => ClassParametersRead::Keys(text),
+            Ok(None) => ClassParametersRead::NotFound,
+            Err(e) => ClassParametersRead::Failed(format!("Failed to read {kind} '{name}': {e}")),
+        };
+    }
+    let found = if group.is_empty() {
+        kube::discovery::pinned_kind(client, &kube::api::GroupVersionKind::gvk("", "v1", kind)).await
+    } else {
+        match kube::discovery::group(client, group).await {
+            Ok(g) => g.recommended_kind(kind).ok_or_else(|| kube::Error::Discovery(DiscoveryError::MissingKind(kind.to_string()))),
+            Err(e) => Err(e),
+        }
+    };
+    let (ar, caps) = match found {
+        Ok(f) => f,
+        Err(kube::Error::Discovery(DiscoveryError::MissingApiGroup(_) | DiscoveryError::MissingKind(_))) => return ClassParametersRead::NotServed,
+        Err(kube::Error::Api(e)) if e.code == 404 => return ClassParametersRead::NotServed,
+        Err(e) => return ClassParametersRead::Failed(format!("Failed to discover {kind}: {e}")),
+    };
+    let api: Api<DynamicObject> = if caps.scope == Scope::Namespaced {
+        if let Err(r) = need_ns() {
+            return r;
+        }
+        Api::namespaced_with(client.clone(), namespace, &ar)
+    } else {
+        Api::all_with(client.clone(), &ar)
+    };
+    match api.get_opt(name).await {
+        Ok(Some(obj)) => match manifest_of(obj) {
+            Ok(yaml) => {
+                let lines: Vec<&str> = yaml.lines().collect();
+                let mut text = lines.iter().take(PARAMETERS_MAX_LINES).copied().collect::<Vec<_>>().join("\n");
+                if lines.len() > PARAMETERS_MAX_LINES {
+                    text.push_str(&format!("\n# … {} more lines", lines.len() - PARAMETERS_MAX_LINES));
+                }
+                ClassParametersRead::Found(text)
+            }
+            Err(e) => ClassParametersRead::Failed(e),
+        },
+        Ok(None) => ClassParametersRead::NotFound,
+        Err(e) => ClassParametersRead::Failed(format!("Failed to read {kind} '{name}': {e}")),
+    }
+}
+
+/// The Gateway API release and channel the CRDs were installed from.
+async fn read_bundle(client: &kube::Client) -> Result<Option<(String, String)>, String> {
+    use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
+    let api: Api<CustomResourceDefinition> = Api::all(client.clone());
+    let meta = api.get_metadata_opt(GATEWAY_CLASS_CRD).await.map_err(|e| format!("Failed to read the {GATEWAY_CLASS_CRD} CRD: {e}"))?;
+    Ok(meta.and_then(|m| {
+        let a = m.metadata.annotations.unwrap_or_default();
+        let get = |k: &str| a.get(&format!("{GROUP}/{k}")).cloned().unwrap_or_default();
+        let (version, channel) = (get("bundle-version"), get("channel"));
+        (!version.is_empty() || !channel.is_empty()).then_some((version, channel))
+    }))
+}
+
+/// Whether a controller's log line is about this class or its parameters:
+/// the class's name as a whole token on a line that says GatewayClass, or
+/// the parameters object's name on a line that names its kind. Access log
+/// lines are skipped, as for an Ingress controller.
+pub(crate) fn class_log_line_is_about(line: &str, class: &str, parameters: Option<(&str, &str)>) -> bool {
+    if line.contains(" HTTP/1.") || line.contains(" HTTP/2") || line.contains("\"GET ") || line.contains("\"POST ") {
+        return false;
+    }
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_';
+    let tokens: Vec<&str> = line.split(|c: char| !word(c)).collect();
+    let lower = line.to_ascii_lowercase();
+    let about_class = !class.is_empty() && lower.contains("gatewayclass") && tokens.contains(&class);
+    let about_parameters = parameters.is_some_and(|(kind, name)| !name.is_empty() && lower.contains(&kind.to_ascii_lowercase()) && tokens.contains(&name));
+    about_class || about_parameters
+}
+
+pub async fn get_gateway_class_diagnostics(context_name: &str, name: &str) -> Result<GatewayClassDiagnostics, String> {
+    use k8s_openapi::api::core::v1::Event;
+    let client = client_for_context(context_name).await?;
+    let served = discover(&client).await?.ok_or_else(|| "The Gateway API is not installed on this cluster".to_string())?;
+    let ar = served.iter().find(|ar| ar.kind == "GatewayClass").ok_or_else(|| "GatewayClass is not served on this cluster".to_string())?;
+    let obj = Api::<DynamicObject>::all_with(client.clone(), ar).get(name).await.map_err(|e| k8s::get_error("GatewayClass", name, e))?;
+    let class = class_info(&obj);
+
+    let reference = obj.data.get("spec").and_then(|s| s.get("parametersRef")).cloned();
+    let (group, kind, ns, param_name) = reference
+        .as_ref()
+        .map(|r| (json_str(Some(r), "group").to_string(), json_str(Some(r), "kind").to_string(), json_str(Some(r), "namespace").to_string(), json_str(Some(r), "name").to_string()))
+        .unwrap_or_default();
+    let parameters_fut = async {
+        match &reference {
+            Some(_) => Some(read_class_parameters(&client, &group, &kind, &ns, &param_name).await),
+            None => None,
+        }
+    };
+    let events_fut = async {
+        let fields = format!("involvedObject.kind=GatewayClass,involvedObject.name={name}");
+        Api::<Event>::all(client.clone())
+            .list(&ListParams::default().fields(&fields))
+            .await
+            .map(|l| {
+                let mut items = l.items;
+                items.sort_by(|a, b| k8s::event_last_seen(b).cmp(&k8s::event_last_seen(a)));
+                items.into_iter().map(k8s::event_to_info).collect::<Vec<_>>()
+            })
+            .map_err(|e| format!("Failed to list events for '{name}': {e}"))
+    };
+    let controller_names: Vec<String> = [class.controller.clone()].into_iter().filter(|c| !c.is_empty()).collect();
+    let (all, parameters, bundle, events, controllers) =
+        tokio::join!(read_all(&client, &served), parameters_fut, read_bundle(&client), events_fut, find_controllers(&client, &controller_names));
+    let parameters = parameters.map(|read| ClassParameters { group: group.clone(), kind: kind.clone(), namespace: ns.clone(), name: param_name.clone(), read });
+
+    let mut gateways: Vec<GatewayInfo> = all.gateways.into_iter().filter(|g| g.class == name).collect();
+    gateways.sort_by(|a, b| a.healthy.cmp(&b.healthy).then_with(|| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name))));
+    let about_parameters = parameters.as_ref().map(|p| (p.kind.as_str(), p.name.as_str()));
+    let controller_logs = controller_logs(&client, &controllers, |l| class_log_line_is_about(l, name, about_parameters)).await;
+
+    Ok(GatewayClassDiagnostics {
+        manifest: manifest_of(obj)?,
+        class,
+        parameters,
+        bundle,
+        gateways,
+        read_error: all.error,
+        controllers,
+        controller_logs,
+        events,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1720,6 +1929,57 @@ mod tests {
         assert!(!log_line_is_about(&zap(r#"{"routes":["httproute/app/web-old/rule/0"]}"#), "HTTPRoute", "app", &names));
         assert!(!log_line_is_about(&zap(r#"{"routes":["httproute/other/web/rule/0"]}"#), "HTTPRoute", "app", &names));
         assert!(log_line_is_about(&zap(r#"{"runner":"provider","namespace":"app","name":"web-svc"}"#), "HTTPRoute", "app", &names));
+    }
+
+    #[test]
+    fn class_log_lines_are_matched_by_the_class_or_its_parameters() {
+        let zap = |msg: &str, fields: &str| format!("2026-12-06T10:00:00.000Z\terror\tprovider\tkubernetes/controller.go:300\t{msg}\t{fields}");
+        let params = Some(("EnvoyProxy", "proxy-config"));
+        assert!(class_log_line_is_about(&zap("failed to process GatewayClass", r#"{"gatewayclass":"eg"}"#), "eg", params));
+        // The name alone, on a line about something else, is not enough.
+        assert!(!class_log_line_is_about(&zap("reconciling gateway", r#"{"namespace":"eg","name":"web"}"#), "eg", params));
+        assert!(!class_log_line_is_about(&zap("failed to process GatewayClass", r#"{"gatewayclass":"eg-internal"}"#), "eg", params));
+        assert!(class_log_line_is_about(&zap("failed to get EnvoyProxy", r#"{"namespace":"envoy-gateway-system","name":"proxy-config"}"#), "eg", params));
+        assert!(!class_log_line_is_about(&zap("failed to get Service", r#"{"name":"proxy-config"}"#), "eg", params));
+        assert!(!class_log_line_is_about(r#"10.0.0.1 - - "GET /gatewayclass/eg HTTP/1.1" 200"#, "eg", params));
+        assert!(!class_log_line_is_about(&zap("failed to get EnvoyProxy", r#"{"name":"proxy-config"}"#), "eg", None));
+    }
+
+    /// Builds the diagnosis payload for every GatewayClass and prints counts
+    /// only: GATEWAY_TEST_CONTEXT=<context> cargo test --lib
+    /// gateway_api::tests::gateway_class_diagnosis_against_a_live_cluster -- --ignored --exact --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn gateway_class_diagnosis_against_a_live_cluster() {
+        let ctx = std::env::var("GATEWAY_TEST_CONTEXT").expect("set GATEWAY_TEST_CONTEXT");
+        let all = get_gateway_api(&ctx).await.unwrap();
+        assert!(!all.classes.is_empty(), "no GatewayClass to diagnose");
+        for c in &all.classes {
+            let d = get_gateway_class_diagnostics(&ctx, &c.name).await.unwrap();
+            let p = crate::claude::build_gateway_class_diagnosis_payload(&ctx, &c.name).await.unwrap();
+            let parameters = d.parameters.as_ref().map(|x| match &x.read {
+                ClassParametersRead::Found(y) => format!("found ({} lines)", y.lines().count()),
+                ClassParametersRead::Keys(_) => "keys".to_string(),
+                other => format!("{other:?}").chars().take(30).collect(),
+            });
+            println!(
+                "class: healthy={} parameters={parameters:?} bundle={:?} gateways={} (failing {}) controllers={:?} log lines={:?} events={:?} tokens={} unavailable sections={}",
+                c.healthy,
+                d.bundle.as_ref().map(Option::is_some),
+                d.gateways.len(),
+                d.gateways.iter().filter(|g| !g.healthy).count(),
+                d.controllers.as_ref().map(|c| c.iter().map(|w| (w.matched_by.clone(), w.ready, w.desired)).collect::<Vec<_>>()),
+                d.controller_logs.as_ref().map(|l| l.as_ref().map(|(pods, lines)| (*pods, lines.len()))),
+                d.events.as_ref().map(Vec::len),
+                p.approx_tokens,
+                p.prompt.matches("unavailable").count(),
+            );
+            let sections: Vec<(String, usize)> = p.prompt.split("\n## ").skip(1).map(|sec| (sec.lines().next().unwrap_or_default().chars().take(40).collect(), sec.lines().count() - 1)).collect();
+            println!("  section lines: {sections:?}");
+            assert_eq!(d.gateways.len(), all.gateways.iter().filter(|g| g.class == c.name).count());
+            assert_eq!(p.prompt.matches("unavailable").count(), 0);
+            assert_eq!(c.healthy, !p.prompt.contains("NOT ACCEPTED"));
+        }
     }
 
     /// Prints counts only. Run against a cluster with and one without the

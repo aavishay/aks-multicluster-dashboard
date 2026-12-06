@@ -6260,6 +6260,7 @@ function setMetricsRange(minutes: number) {
   diagnoseService,
   diagnoseIngress,
   diagnoseGateway,
+  diagnoseGatewayClass,
   diagnoseRoute,
   diagnoseNamespace,
   diagnosePvc,
@@ -7474,6 +7475,8 @@ function renderClaudeDiagnosePanel(): string {
                   ? "Its routes, TLS and address, whether its class exists and its controller is up, the controller's log lines about it, each backend Service with its port and ready endpoints, each TLS Secret (checked by key name and the certificate's public fields, never the key), cert-manager's view of them, other Ingresses on its hosts, its events, and its manifest."
                   : d.kind === "Gateway"
                   ? "Its conditions, listeners and addresses, its GatewayClass, each listener's certificate (checked by key name and the certificate's public fields, never the key) and any ReferenceGrant it needs, the proxies and Service its controller created for it, the routes attached to it, the controller's log lines about it, its events, and its manifest."
+                  : d.kind === "GatewayClass"
+                  ? "Its controller and conditions, the release and channel of the Gateway API CRDs, the object its parametersRef names (a ConfigMap or Secret by key names and sizes, never values), the Gateways of this class with the state of each, the Deployments running its controller and their log lines about it, its events, and its manifest."
                   : isRouteKind(d.kind)
                   ? "Its hostnames and rules, each parent's verdict on it with every listener of its Gateways checked against it, each backend Service with its port and ready endpoints and any ReferenceGrant it needs, other routes on the same listener claiming an overlapping hostname and the same match, the controller's log lines about it, its events, and its manifest."
                   : d.kind === "Service"
@@ -9006,6 +9009,10 @@ function diagnoseIngress(ctx: string, namespace: string, name: string) {
 
 function diagnoseGateway(ctx: string, namespace: string, name: string) {
   startDiagnosis(ctx, "Gateway", namespace, name, "", () => api.aiBuildGatewayDiagnosis(ctx, namespace, name));
+}
+
+function diagnoseGatewayClass(ctx: string, name: string) {
+  startDiagnosis(ctx, "GatewayClass", "", name, "", () => api.aiBuildGatewayClassDiagnosis(ctx, name));
 }
 
 function diagnoseRoute(ctx: string, kind: string, namespace: string, name: string) {
@@ -13251,6 +13258,7 @@ function eventDiagnosisTable(): Record<string, EventDiagnosis> {
     PersistentVolumeClaim: { group: "", what: "pvc", label: "volume claim", listed: (ctx, ns, n) => listedIn(state.pvcs.get(ctx), ns, n) },
     Ingress: { group: "networking.k8s.io", what: "ingress", label: "ingress", listed: (ctx, ns, n) => listedIn(state.ingresses.get(ctx), ns, n) },
     Gateway: { group: GATEWAY_API_GROUP, what: "gateway", label: "gateway", listed: (ctx, ns, n) => listedInResult(state.gatewayApi.get(ctx), (r) => r.gateways, ns, n) },
+    GatewayClass: { group: GATEWAY_API_GROUP, what: "gatewayclass", label: "gateway class", listed: (ctx, ns, n) => listedInResult(state.gatewayApi.get(ctx), (r) => r.classes, ns, n) },
     ...Object.fromEntries(
       ROUTE_KINDS.map((k) => [
         k,
@@ -15631,6 +15639,8 @@ function renderResourceDetailPanel(): string {
                   ? claudeDiagnoseButton(`window.__app.diagnoseIngress(${jsArg(rd.ctx)},${jsArg(rd.namespace)},${jsArg(rd.name)})`, "ingress")
                   : rd.kind === "Gateway"
                   ? claudeDiagnoseButton(`window.__app.diagnoseGateway(${jsArg(rd.ctx)},${jsArg(rd.namespace)},${jsArg(rd.name)})`, "gateway")
+                  : rd.kind === "GatewayClass"
+                  ? claudeDiagnoseButton(`window.__app.diagnoseGatewayClass(${jsArg(rd.ctx)},${jsArg(rd.name)})`, "gateway class")
                   : isRouteKind(rd.kind)
                   ? claudeDiagnoseButton(`window.__app.diagnoseRoute(${jsArg(rd.ctx)},${jsArg(rd.kind)},${jsArg(rd.namespace)},${jsArg(rd.name)})`, "route")
                   : rd.kind === "PersistentVolumeClaim"
@@ -17106,6 +17116,9 @@ function runDiagnosis(s: DiagnoseSubject): boolean {
       return true;
     case "gateway":
       diagnoseGateway(ctx, ns, name);
+      return true;
+    case "gatewayclass":
+      diagnoseGatewayClass(ctx, name);
       return true;
     case "route":
       diagnoseRoute(ctx, s.kind || "HTTPRoute", ns, name);
