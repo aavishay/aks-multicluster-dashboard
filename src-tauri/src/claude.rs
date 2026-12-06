@@ -927,6 +927,56 @@ Some values are replaced with [REDACTED] before you see them — secrets and \
 personal data are stripped deliberately. Do not speculate about redacted \
 contents, and do not ask for them.";
 
+const DIAGNOSE_GATEWAY_CLASS_SYSTEM: &str = "\
+You diagnose Kubernetes Gateway API GatewayClasses for an experienced SRE.
+
+You are given the class's controller name and conditions; the release and \
+channel of the cluster's Gateway API CRDs; the object its parametersRef \
+names, if any — whether it exists and its spec; the Gateways of this class \
+with the state of each, failing first; the Deployments that run its \
+controller and whether they are up; the controller's own log lines from the \
+last hour about the class or its parameters; its events; and its manifest. \
+Respond with:
+1. The most likely root cause, stated plainly.
+2. The specific evidence that points there — cite the condition, the \
+parameters object, the controller workload, the log line, or the field.
+3. Concrete next steps: the exact command to run or field to change.
+
+Read conditions as the Gateway API defines them: True is healthy. Accepted \
+Unknown with reason Pending, or no conditions at all, means no controller \
+with that controllerName has claimed the class; Unknown with reason Stale \
+means the controller has not reported on the current spec, which is either \
+a moment's lag or a controller that has stopped.
+
+Say which of these you are looking at, because the fixes differ:
+- No controller: nothing claims the class — the controller is not \
+installed, is scaled to zero or crashing, or the class's controllerName \
+does not match the one the controller watches (a typo, or the value of \
+another implementation). Every Gateway of the class waits with Accepted \
+Unknown.
+- Invalid parameters (Accepted False, InvalidParameters): the parametersRef \
+names an object that does not exist, a kind the controller does not \
+support or whose CRD is not installed, a namespaced kind without a \
+namespace, or an object whose spec the controller rejects — its log says \
+which field.
+- Unsupported version (SupportedVersion False, or Accepted False with \
+UnsupportedVersion): the cluster's Gateway API CRDs are a release the \
+controller does not support; name both, and whether to upgrade the CRDs or \
+the controller.
+- The class is accepted but its Gateways are failing: say so, name what \
+they have in common, and point at them — each Gateway has its own \
+diagnosis.
+
+If the class is healthy, say so plainly rather than inventing a problem.
+
+Be direct; assume fluency with kubectl. Prefer one well-supported cause over \
+a list of possibilities. If the evidence is genuinely insufficient, say so \
+and name what would settle it.
+
+Some values are replaced with [REDACTED] before you see them — secrets and \
+personal data are stripped deliberately. Do not speculate about redacted \
+contents, and do not ask for them.";
+
 const DIAGNOSE_ROUTE_SYSTEM: &str = "\
 You diagnose Kubernetes Gateway API routes — HTTPRoute, GRPCRoute, TLSRoute, \
 TCPRoute and UDPRoute — for an experienced SRE.
@@ -4034,6 +4084,132 @@ pub async fn build_gateway_diagnosis_payload(context_name: &str, namespace: &str
          ## Events\n{}\n\n\
          ## Manifest (managed fields omitted)\n```yaml\n{}\n```",
         state.text, class.text, certificates.text, data_plane.text, routes.text, controllers.text, logs.text, events.text, manifest.text,
+    );
+
+    Ok(ClaudeDiagnosisPayload { approx_tokens: approx_tokens(&prompt), prompt, redaction_summary, log_note: None })
+}
+
+/// The class's own state: its controller, conditions and the CRD release.
+fn render_gateway_class_state(c: &crate::models::GatewayClassInfo, bundle: &Result<Option<(String, String)>, String>) -> String {
+    let mut lines = vec![format!("controller: {}", if c.controller.is_empty() { "(none named)" } else { &c.controller })];
+    if !c.description.is_empty() {
+        lines.push(format!("description: {}", c.description));
+    }
+    lines.push(format!("conditions: {}", render_gateway_conditions(&c.conditions)));
+    if let Some(p) = &c.problem {
+        lines.push(format!("NOT ACCEPTED: {p}"));
+    }
+    lines.push(match bundle {
+        Ok(Some((version, channel))) => format!(
+            "Gateway API CRDs: release {}, {} channel",
+            if version.is_empty() { "unknown" } else { version },
+            if channel.is_empty() { "unknown" } else { channel }
+        ),
+        Ok(None) => "Gateway API CRDs: no release or channel annotation (not installed from the upstream bundle)".to_string(),
+        Err(e) => format!("(Gateway API CRD release unavailable: {e})"),
+    });
+    lines.join("\n")
+}
+
+fn render_gateway_class_parameters(p: &Option<crate::gateway_api::ClassParameters>) -> String {
+    use crate::gateway_api::ClassParametersRead;
+    let Some(p) = p else {
+        return "(no parametersRef: the controller's defaults apply)".to_string();
+    };
+    let kind = if p.group.is_empty() { p.kind.clone() } else { format!("{}.{}", p.kind, p.group) };
+    let at = if p.namespace.is_empty() { p.name.clone() } else { format!("{}/{}", p.namespace, p.name) };
+    match &p.read {
+        ClassParametersRead::Keys(text) => format!("{kind} {at}: exists; {text}"),
+        ClassParametersRead::Found(yaml) => format!("{kind} {at}: exists\n```yaml\n{yaml}\n```"),
+        ClassParametersRead::NotFound => format!("PARAMETERSREF NAMES {kind} {at}, WHICH DOES NOT EXIST: the controller cannot accept the class until it does"),
+        ClassParametersRead::NotServed => format!("PARAMETERSREF NAMES KIND {kind}, WHICH THIS CLUSTER DOES NOT SERVE: its CRD is not installed"),
+        ClassParametersRead::NoNamespace => format!("PARAMETERSREF NAMES {kind} {at} WITHOUT A NAMESPACE, BUT {} IS NAMESPACED: the reference cannot resolve", p.kind),
+        ClassParametersRead::Failed(e) => format!("(parameters {kind} {at} unavailable: {e})"),
+    }
+}
+
+/// How much of a parameters object's YAML to keep.
+const PARAMETERS_MAX_LINES: usize = 150;
+
+/// The first `max` lines of already-redacted text, and how many were left out.
+fn cap_lines(text: &str, max: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= max {
+        return text.to_string();
+    }
+    format!("{}\n# … {} more lines", lines[..max].join("\n"), lines.len() - max)
+}
+
+/// How many of a class's Gateways to name; the rest are counted.
+const DIAGNOSE_CLASS_GATEWAYS: usize = 20;
+
+fn render_gateway_class_gateways(gateways: &[crate::models::GatewayInfo], read_error: &Option<String>) -> String {
+    let mut lines = Vec::new();
+    if gateways.is_empty() {
+        lines.push("(no Gateway uses this class)".to_string());
+    } else {
+        let failing = gateways.iter().filter(|g| !g.healthy).count();
+        lines.push(format!("{} Gateways, {failing} failing", gateways.len()));
+        for g in gateways.iter().take(DIAGNOSE_CLASS_GATEWAYS) {
+            lines.push(match &g.problem {
+                Some(p) if !g.healthy => format!("- {}/{}: FAILING — {p}", g.namespace, g.name),
+                _ => format!("- {}/{}: accepted and programmed, {} routes attached", g.namespace, g.name, g.attached_routes),
+            });
+        }
+        // Failing first, so the rest are failing only when all those shown are.
+        let rest = gateways.get(DIAGNOSE_CLASS_GATEWAYS..).unwrap_or_default();
+        match rest.iter().filter(|g| !g.healthy).count() {
+            _ if rest.is_empty() => {}
+            0 => lines.push(format!("… and {} more, none failing", rest.len())),
+            n => lines.push(format!("… and {} more, {n} of them failing", rest.len())),
+        }
+    }
+    if let Some(e) = read_error {
+        lines.push(format!("(Gateways unavailable: {e})"));
+    }
+    lines.join("\n")
+}
+
+/// A GatewayClass is a claim by a controller: what can be wrong is a
+/// controller that is absent or does not answer to its name, parameters it
+/// cannot use, or CRDs of a release it does not support.
+pub async fn build_gateway_class_diagnosis_payload(context_name: &str, name: &str) -> Result<ClaudeDiagnosisPayload, String> {
+    let d = crate::gateway_api::get_gateway_class_diagnostics(context_name, name).await?;
+
+    let state = redact::redact(&render_gateway_class_state(&d.class, &d.bundle));
+    // Redacted whole, then cut to length: cut first, a PEM block could lose
+    // the END line the redaction rule needs and reach the payload intact.
+    let mut class_parameters = d.parameters;
+    let mut parameters_object = None;
+    if let Some(crate::gateway_api::ClassParameters { read: crate::gateway_api::ClassParametersRead::Found(yaml), .. }) = class_parameters.as_mut() {
+        let r = redact::redact(yaml);
+        *yaml = cap_lines(&r.text, PARAMETERS_MAX_LINES);
+        parameters_object = Some(r);
+    }
+    let parameters = redact::redact(&render_gateway_class_parameters(&class_parameters));
+    let gateways = redact::redact(&render_gateway_class_gateways(&d.gateways, &d.read_error));
+    let none = if d.class.controller.is_empty() {
+        "(the class names no controller)".to_string()
+    } else {
+        format!("(no Deployment names {} in its args or runs a known image for it: the controller may not be installed, or runs outside the cluster)", d.class.controller)
+    };
+    let controllers = redact::redact(&render_controller_workloads(&d.controllers, &none, "nothing reconciles this class or its Gateways, so nothing it reports is current"));
+    let logs = redact::redact(&render_gateway_controller_logs(&d.controller_logs, "this GatewayClass or its parameters"));
+    let events = redact::redact(&render_nap_events(&d.events, "(no events for this GatewayClass)", false, 25));
+    let manifest = redact::redact(&d.manifest);
+
+    let redaction_summary = redact::Redacted::merge([&state, &parameters, &gateways, &controllers, &logs, &events, &manifest].into_iter().chain(parameters_object.as_ref())).summary();
+
+    let prompt = format!(
+        "GatewayClass {name}.\n\n\
+         ## State\n{}\n\n\
+         ## Parameters (what its parametersRef names)\n{}\n\n\
+         ## Gateways of this class\n{}\n\n\
+         ## Controller\n{}\n\n\
+         ## Controller log (last hour, lines about this class and its parameters)\n{}\n\n\
+         ## Events\n{}\n\n\
+         ## Manifest (managed fields omitted)\n```yaml\n{}\n```",
+        state.text, parameters.text, gateways.text, controllers.text, logs.text, events.text, manifest.text,
     );
 
     Ok(ClaudeDiagnosisPayload { approx_tokens: approx_tokens(&prompt), prompt, redaction_summary, log_note: None })
@@ -8567,6 +8743,7 @@ pub async fn diagnose(prompt: &str, kind: &str, on_token: tauri::ipc::Channel<St
         "Namespace" => DIAGNOSE_NAMESPACE_SYSTEM,
         "Ingress" => DIAGNOSE_INGRESS_SYSTEM,
         "Gateway" => DIAGNOSE_GATEWAY_SYSTEM,
+        "GatewayClass" => DIAGNOSE_GATEWAY_CLASS_SYSTEM,
         "HTTPRoute" | "GRPCRoute" | "TLSRoute" | "TCPRoute" | "UDPRoute" => DIAGNOSE_ROUTE_SYSTEM,
         "PersistentVolumeClaim" => DIAGNOSE_PVC_SYSTEM,
         "PodDisruptionBudget" => DIAGNOSE_PDB_SYSTEM,
@@ -10038,6 +10215,89 @@ no endpoints available for service \"example-metrics-victoria-metrics-operator\"
         // Not zap: no tab-separated level.
         assert!(zap_console_line("I1102 10:00:00.000000 7 file.go:12] msg").is_none());
         assert!(zap_console_line(r#"{"level":"info","msg":"m"}"#).is_none());
+    }
+
+    #[test]
+    fn a_gateway_class_names_what_keeps_it_from_being_accepted() {
+        use crate::gateway_api::{ClassParameters, ClassParametersRead};
+        use crate::models::PodConditionInfo;
+        let cond = |status: &str, reason: &str, message: &str| PodConditionInfo {
+            condition_type: "Accepted".into(),
+            status: status.into(),
+            reason: reason.into(),
+            message: message.into(),
+            last_transition: None,
+        };
+        let class = |conditions: Vec<PodConditionInfo>, problem: Option<&str>| crate::models::GatewayClassInfo {
+            name: "eg".into(),
+            controller: "gateway.envoyproxy.io/gatewayclass-controller".into(),
+            description: String::new(),
+            healthy: problem.is_none(),
+            problem: problem.map(str::to_string),
+            conditions,
+            age_days: 1,
+            age_seconds: 86_400,
+            created_at: None,
+        };
+        let bundle = Ok(Some(("v1.5.1".to_string(), "experimental".to_string())));
+        assert_eq!(
+            render_gateway_class_state(&class(vec![cond("True", "Accepted", "")], None), &bundle),
+            "controller: gateway.envoyproxy.io/gatewayclass-controller\nconditions: Accepted True\nGateway API CRDs: release v1.5.1, experimental channel"
+        );
+        let refused = render_gateway_class_state(
+            &class(vec![cond("False", "InvalidParameters", "EnvoyProxy not found")], Some("Accepted is False: InvalidParameters — EnvoyProxy not found")),
+            &Ok(None),
+        );
+        assert!(refused.contains("conditions: Accepted: FALSE (InvalidParameters — EnvoyProxy not found)"), "{refused}");
+        assert!(refused.contains("NOT ACCEPTED: Accepted is False: InvalidParameters"), "{refused}");
+        assert!(refused.ends_with("no release or channel annotation (not installed from the upstream bundle)"), "{refused}");
+
+        let params = |read: ClassParametersRead, namespace: &str| {
+            Some(ClassParameters { group: "gateway.envoyproxy.io".into(), kind: "EnvoyProxy".into(), namespace: namespace.into(), name: "proxy-config".into(), read })
+        };
+        assert_eq!(render_gateway_class_parameters(&None), "(no parametersRef: the controller's defaults apply)");
+        assert_eq!(
+            render_gateway_class_parameters(&params(ClassParametersRead::NotFound, "envoy-gateway-system")),
+            "PARAMETERSREF NAMES EnvoyProxy.gateway.envoyproxy.io envoy-gateway-system/proxy-config, WHICH DOES NOT EXIST: the controller cannot accept the class until it does"
+        );
+        assert!(render_gateway_class_parameters(&params(ClassParametersRead::NotServed, "x")).starts_with("PARAMETERSREF NAMES KIND EnvoyProxy.gateway.envoyproxy.io, WHICH THIS CLUSTER DOES NOT SERVE"));
+        assert!(render_gateway_class_parameters(&params(ClassParametersRead::NoNamespace, "")).contains("WITHOUT A NAMESPACE, BUT EnvoyProxy IS NAMESPACED"));
+        assert!(render_gateway_class_parameters(&params(ClassParametersRead::Found("kind: EnvoyProxy".into()), "x")).ends_with("exists\n```yaml\nkind: EnvoyProxy\n```"));
+        let keys = Some(ClassParameters { group: String::new(), kind: "ConfigMap".into(), namespace: "x".into(), name: "cfg".into(), read: ClassParametersRead::Keys("keys (values withheld): a (3 bytes)".into()) });
+        assert_eq!(render_gateway_class_parameters(&keys), "ConfigMap x/cfg: exists; keys (values withheld): a (3 bytes)");
+
+        let gateway = |name: &str, problem: Option<&str>| crate::models::GatewayInfo {
+            namespace: "edge".into(),
+            name: name.into(),
+            class: "eg".into(),
+            addresses: Vec::new(),
+            listeners: Vec::new(),
+            attached_routes: 2,
+            conditions: Vec::new(),
+            healthy: problem.is_none(),
+            problem: problem.map(str::to_string),
+            age_days: 1,
+            age_seconds: 86_400,
+            created_at: None,
+        };
+        assert_eq!(render_gateway_class_gateways(&[], &None), "(no Gateway uses this class)");
+        assert_eq!(
+            render_gateway_class_gateways(&[gateway("a", Some("Programmed is False: AddressNotAssigned")), gateway("b", None)], &None),
+            "2 Gateways, 1 failing\n- edge/a: FAILING — Programmed is False: AddressNotAssigned\n- edge/b: accepted and programmed, 2 routes attached"
+        );
+        let many: Vec<_> = (0..DIAGNOSE_CLASS_GATEWAYS + 3).map(|i| gateway(&format!("g{i}"), None)).collect();
+        assert!(render_gateway_class_gateways(&many, &None).ends_with("… and 3 more, none failing"));
+        assert_eq!(render_gateway_class_gateways(&[], &Some("Failed to list Gateways: forbidden".into())), "(no Gateway uses this class)\n(Gateways unavailable: Failed to list Gateways: forbidden)");
+        assert_eq!(cap_lines("a\nb\nc", 2), "a\nb\n# … 1 more lines");
+        assert_eq!(cap_lines("a\nb", 2), "a\nb");
+        // A private key that straddles the cut is redacted whole first.
+        let mut yaml: Vec<String> = (0..PARAMETERS_MAX_LINES - 2).map(|i| format!("k{i}: v")).collect();
+        yaml.push("key: |".into());
+        yaml.push("  -----BEGIN PRIVATE KEY-----".into());
+        yaml.extend((0..10).map(|_| "  MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7".to_string()));
+        yaml.push("  -----END PRIVATE KEY-----".into());
+        let capped = cap_lines(&redact::redact(&yaml.join("\n")).text, PARAMETERS_MAX_LINES);
+        assert!(!capped.contains("MIIEvQ"), "{capped}");
     }
 
     #[test]

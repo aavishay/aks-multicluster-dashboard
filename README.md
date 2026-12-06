@@ -167,7 +167,7 @@ which installs for your user alone and needs no admin rights.
 
 ### Optional: AI diagnosis
 
-Any node, namespace, NAP NodePool, workload, pod, Job, CronJob, Service, Ingress, Gateway, Gateway API route, PVC, PersistentVolume, PodDisruptionBudget, ConfigMap, Secret, ServiceAccount, ExternalSecret, SecretStore, ClusterSecretStore, HPA, KEDA
+Any node, namespace, NAP NodePool, workload, pod, Job, CronJob, Service, Ingress, Gateway, GatewayClass, Gateway API route, PVC, PersistentVolume, PodDisruptionBudget, ConfigMap, Secret, ServiceAccount, ExternalSecret, SecretStore, ClusterSecretStore, HPA, KEDA
 ScaledObject or ScaledJob, Argo CD application or Helm release can be diagnosed by an AI model: open it
 and click **Diagnose** in its panel, or press `⌘D` on a focused row. An event offers the diagnosis of the
 object it is about the same way — for a pod, with the logs of the container the event names; for a
@@ -194,6 +194,13 @@ The app gathers the status, events and manifest behind it, plus what that kind o
   controller created for it with that Service's events while it has no
   address, the routes attached to it failing first, and the controller's own
   log lines about it;
+- a GatewayClass: the release and channel of the cluster's Gateway API CRDs
+  (which its controller's SupportedVersion checks), the object its
+  parametersRef names and whether it exists — a ConfigMap or Secret by key
+  names and sizes only — the Gateways of the class failing first, the
+  Deployments running its controller, and the controller's own log lines
+  about the class or its parameters (the CRD release needs `get` on
+  `customresourcedefinitions`);
 - a route (HTTPRoute, GRPCRoute, TLSRoute, TCPRoute, UDPRoute): each parent's
   verdict on it, with every listener of its Gateways checked against it —
   whether the parentRef picks it, whether its allowedRoutes admits the
