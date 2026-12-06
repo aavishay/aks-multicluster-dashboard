@@ -568,8 +568,9 @@ cordoned, reporting a fault condition or near full, and the kubelet \
 versions; its pods that are failing, grouped by what they fail with, and \
 those restarting often; workloads short of replicas; the Warning events of \
 the last hour grouped by reason; APIServices that are not available; \
-admission webhooks the API server cannot reach; PodDisruptionBudgets that \
-block every eviction; ResourceQuotas nearly or wholly used; namespaces stuck \
+admission webhooks failing the checks made on them (URL webhooks are not \
+checked); PodDisruptionBudgets that allow no disruption, each saying whether \
+an unready pod can still be evicted; ResourceQuotas nearly or wholly used; namespaces stuck \
 Terminating; volume claims not bound; and Node Auto Provisioning's \
 NodePools that are not ready. Respond with:
 1. A verdict in one line: healthy, degraded, or broken — and why.
@@ -9021,7 +9022,8 @@ fn render_cluster_pods(pods: &Result<Vec<crate::models::PodInfo>, String>) -> St
         lines.push(format!("… and {} more reasons", groups.len() - CLUSTER_GROUPS));
     }
     // Running and ready now, but restarting: a crash loop between failures.
-    let mut restarting: Vec<&crate::models::PodInfo> = pods.iter().filter(|p| !pod_is_failing(p) && p.restarts >= 10).collect();
+    // Not a Succeeded pod: a Job that restarted on its way to finishing is done.
+    let mut restarting: Vec<&crate::models::PodInfo> = pods.iter().filter(|p| p.phase == "Running" && !pod_is_failing(p) && p.restarts >= 10).collect();
     restarting.sort_by(|a, b| b.restarts.cmp(&a.restarts));
     if !restarting.is_empty() {
         let names: Vec<String> = restarting.iter().map(|p| format!("{}/{} ({})", p.namespace, p.name, p.restarts)).collect();
@@ -9030,15 +9032,25 @@ fn render_cluster_pods(pods: &Result<Vec<crate::models::PodInfo>, String>) -> St
     lines.join("\n")
 }
 
-fn render_cluster_workloads(workloads: &Result<Vec<crate::models::WorkloadInfo>, String>) -> String {
-    let workloads = match workloads {
+fn render_cluster_workloads(workloads: &Result<(Vec<crate::models::WorkloadInfo>, Vec<String>), String>) -> String {
+    let (workloads, errors) = match workloads {
         Ok(w) => w,
         Err(e) => return format!("(workloads unavailable: {e})"),
     };
     let mut short: Vec<&crate::models::WorkloadInfo> = workloads.iter().filter(|w| !w.healthy && w.desired > 0).collect();
     short.sort_by(|a, b| (b.desired - b.ready).cmp(&(a.desired - a.ready)).then_with(|| (&a.namespace, &a.name).cmp(&(&b.namespace, &b.name))));
     let lines = short.iter().map(|w| format!("- {} {}/{}: {} of {} ready", w.kind, w.namespace, w.name, w.ready, w.desired)).collect();
-    capped_lines(lines, CLUSTER_OBJECTS, &format!("(all {} Deployments, StatefulSets and DaemonSets have the replicas they ask for)", workloads.len()))
+    // A kind that could not be listed is not healthy, only unread.
+    let none = if errors.is_empty() {
+        format!("(all {} Deployments, StatefulSets and DaemonSets have the replicas they ask for)", workloads.len())
+    } else {
+        format!("(all {} of the kinds that could be listed have the replicas they ask for)", workloads.len())
+    };
+    let mut out = capped_lines(lines, CLUSTER_OBJECTS, &none);
+    for e in errors {
+        out.push_str(&format!("\n({e})"));
+    }
+    out
 }
 
 fn render_cluster_warnings(events: &Result<Vec<crate::models::EventInfo>, String>, now: chrono::DateTime<chrono::Utc>) -> String {
@@ -9055,18 +9067,24 @@ fn render_cluster_warnings(events: &Result<Vec<crate::models::EventInfo>, String
     // hit, and says how long it has been going on instead.
     struct Group {
         reason: String,
-        objects: Vec<String>,
+        /// Each object once, by UID: a pod recreated under the same name is
+        /// another object, and a cluster-scoped one is one object whatever
+        /// namespace its Events were written in.
+        seen: std::collections::HashSet<String>,
+        /// How they read, each label once — two pods of one name read alike.
+        labels: Vec<String>,
         kinds: Vec<(String, usize)>,
         first_seen: Option<chrono::DateTime<chrono::Utc>>,
         message: String,
     }
     let mut groups: Vec<Group> = Vec::new();
     for e in recent {
-        let object = if e.namespace.is_empty() { e.involved_object.clone() } else { format!("{}/{}", e.namespace, e.involved_object) };
+        let identity = if e.object_uid.is_empty() { format!("{}/{}/{}", e.object_kind, e.object_namespace, e.object_name) } else { e.object_uid.clone() };
+        let label = if e.object_namespace.is_empty() { e.involved_object.clone() } else { format!("{}/{}", e.object_namespace, e.involved_object) };
         let group = match groups.iter_mut().position(|g| g.reason == e.reason) {
             Some(i) => &mut groups[i],
             None => {
-                groups.push(Group { reason: e.reason.clone(), objects: Vec::new(), kinds: Vec::new(), first_seen: None, message: e.message.clone() });
+                groups.push(Group { reason: e.reason.clone(), seen: Default::default(), labels: Vec::new(), kinds: Vec::new(), first_seen: None, message: e.message.clone() });
                 groups.last_mut().expect("just pushed")
             }
         };
@@ -9075,10 +9093,12 @@ fn render_cluster_warnings(events: &Result<Vec<crate::models::EventInfo>, String
         }
         // An object reported twice (a Pod's container and the Pod) is one
         // object, and counted under its kind once.
-        if group.objects.contains(&object) {
+        if !group.seen.insert(identity) {
             continue;
         }
-        group.objects.push(object);
+        if !group.labels.contains(&label) {
+            group.labels.push(label);
+        }
         match group.kinds.iter_mut().find(|(k, _)| *k == e.object_kind) {
             Some((_, n)) => *n += 1,
             None => group.kinds.push((e.object_kind.clone(), 1)),
@@ -9087,21 +9107,21 @@ fn render_cluster_warnings(events: &Result<Vec<crate::models::EventInfo>, String
     if groups.is_empty() {
         return "(no Warning event in the last hour)".to_string();
     }
-    groups.sort_by(|a, b| b.objects.len().cmp(&a.objects.len()).then_with(|| a.reason.cmp(&b.reason)));
+    groups.sort_by(|a, b| b.seen.len().cmp(&a.seen.len()).then_with(|| a.reason.cmp(&b.reason)));
     let mut lines = Vec::new();
     for g in groups.iter().take(CLUSTER_GROUPS) {
         let kinds = g.kinds.iter().map(|(k, n)| format!("{k} ×{n}")).collect::<Vec<_>>().join(", ");
         let age = match g.first_seen {
             Some(t) if t >= since => "new this hour".to_string(),
-            Some(t) => format!("{}going on for {}", if g.objects.len() == 1 { "" } else { "the oldest " }, job_span((now - t).num_seconds())),
+            Some(t) => format!("{}going on for {}", if g.seen.len() == 1 { "" } else { "the oldest " }, job_span((now - t).num_seconds())),
             None => "since unknown".to_string(),
         };
         lines.push(format!(
             "- {}: {} object{} ({kinds}), {age}, e.g. {} — {}",
             g.reason,
-            g.objects.len(),
-            if g.objects.len() == 1 { "" } else { "s" },
-            named_some(&g.objects, CLUSTER_EXAMPLES),
+            g.seen.len(),
+            if g.seen.len() == 1 { "" } else { "s" },
+            named_some(&g.labels, CLUSTER_EXAMPLES),
             one_line(&g.message, 240)
         ));
     }
@@ -9138,14 +9158,28 @@ fn render_cluster_webhooks(configs: &Result<Vec<crate::models::WebhookConfigInfo
         })
         .collect();
     let hooks: Vec<&crate::models::WebhookInfo> = configs.iter().flat_map(|c| &c.webhooks).collect();
+    // What is checked is a Service's existence, port and ready endpoints,
+    // and the caBundle; a URL is not called, and a Service whose endpoints
+    // could not be read is not known to be up. Say which, rather than
+    // vouching for reachability.
+    let urls = hooks.iter().filter(|w| w.service_name.is_empty()).count();
+    let unknown = hooks.iter().filter(|w| !w.service_name.is_empty() && w.healthy && w.ready_endpoints.is_none()).count();
+    let mut unverified = Vec::new();
+    if urls > 0 {
+        unverified.push(format!("{urls} call a URL, which is not checked"));
+    }
+    if unknown > 0 {
+        unverified.push(format!("{unknown} call a Service whose endpoints could not be read"));
+    }
     capped_lines(
         lines,
         CLUSTER_OBJECTS,
         &format!(
-            "(the API server can reach every webhook: {} configurations, {} webhooks, {} of them failurePolicy Fail)",
+            "(no webhook fails the checks made here — its Service, port, ready endpoints and caBundle: {} configurations, {} webhooks, {} of them failurePolicy Fail{})",
             configs.len(),
             hooks.len(),
-            hooks.iter().filter(|w| w.failure_policy == "Fail").count()
+            hooks.iter().filter(|w| w.failure_policy == "Fail").count(),
+            if unverified.is_empty() { String::new() } else { format!("; not verified: {}", unverified.join(", ")) }
         ),
     )
 }
@@ -9155,15 +9189,28 @@ fn render_cluster_pdbs(pdbs: &Result<Vec<crate::models::PdbInfo>, String>, nodes
         Ok(p) => p,
         Err(e) => return format!("(PodDisruptionBudgets unavailable: {e})"),
     };
+    // No disruption allowed stops the eviction of healthy pods only: a
+    // running pod that is not ready may still go, as the budget's
+    // unhealthyPodEvictionPolicy says — the same reading as the PDB's own
+    // diagnosis.
     let blocking: Vec<String> = pdbs
         .iter()
         .filter(|p| p.expected_pods > 0 && p.disruptions_allowed == 0)
-        .map(|p| format!("- {}/{}: 0 disruptions allowed, {} of {} pods healthy, needs {}", p.namespace, p.name, p.current_healthy, p.expected_pods, p.desired_healthy))
+        .map(|p| {
+            let unready = if p.unhealthy_pod_eviction_policy == "AlwaysAllow" {
+                "an unready running pod can still be evicted (AlwaysAllow)"
+            } else if p.current_healthy >= p.desired_healthy {
+                "the budget is met, so an unready running pod can still be evicted (IfHealthyBudget)"
+            } else {
+                "the budget is not met, so an unready running pod cannot be evicted either (IfHealthyBudget)"
+            };
+            format!("- {}/{}: no healthy pod may be evicted, {} of {} pods healthy, needs {}; {unready}", p.namespace, p.name, p.current_healthy, p.expected_pods, p.desired_healthy)
+        })
         .collect();
     let cordoned = nodes.as_ref().map(|n| n.iter().filter(|n| n.unschedulable).count()).unwrap_or(0);
-    let mut out = capped_lines(blocking.clone(), CLUSTER_OBJECTS, &format!("(none of the {} PodDisruptionBudgets blocks evictions)", pdbs.len()));
+    let mut out = capped_lines(blocking.clone(), CLUSTER_OBJECTS, &format!("(every one of the {} PodDisruptionBudgets allows a disruption now, or covers no pod)", pdbs.len()));
     if !blocking.is_empty() && cordoned > 0 {
-        out.push_str(&format!("\n{cordoned} nodes are cordoned: a drain or upgrade of them waits on any of these with pods there"));
+        out.push_str(&format!("\n{cordoned} nodes are cordoned: a drain or upgrade of them waits on any of these with a healthy pod there"));
     }
     out
 }
@@ -9251,8 +9298,8 @@ pub async fn build_cluster_diagnosis_payload(context_name: &str) -> Result<Claud
         ("Workloads short of replicas", render_cluster_workloads(&d.workloads)),
         ("Warning events in the last hour, by reason", render_cluster_warnings(&d.warnings, now)),
         ("APIServices not available", render_cluster_api_services(&d.api_services)),
-        ("Admission webhooks the API server cannot reach", render_cluster_webhooks(&d.webhooks)),
-        ("PodDisruptionBudgets blocking every eviction", render_cluster_pdbs(&d.pdbs, &d.nodes)),
+        ("Admission webhooks failing", render_cluster_webhooks(&d.webhooks)),
+        ("PodDisruptionBudgets allowing no disruption", render_cluster_pdbs(&d.pdbs, &d.nodes)),
         ("ResourceQuotas nearly used up", render_cluster_quotas(&d.quotas)),
         ("Namespaces stuck terminating", render_cluster_namespaces(&d.namespaces)),
         ("Volume claims not bound", render_cluster_pvcs(&d.pvcs)),
@@ -13329,21 +13376,28 @@ no endpoints available for service \"example-metrics-victoria-metrics-operator\"
             failing("worker-1", "prod", "worker", "OOMKilled (exit 137)"),
             pod("web-1", "Running", "1/1", 0),
             pod("flaky-1", "Running", "1/1", 25),
+            // Done: a Job that restarted on its way to finishing is not restarting now.
+            pod("job-1", "Succeeded", "0/1", 30),
         ];
         let out = render_cluster_pods(&Ok(pods));
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines[0], "5 pods, 3 failing");
+        assert_eq!(lines[0], "6 pods, 3 failing");
         // One group across two Deployments' containers, not one per container.
         assert!(lines[1].starts_with("- CrashLoopBackOff: 2 pods in 2 namespaces, e.g. prod/api-1, scan/barcode-1"), "{out}");
         assert!(lines[2].starts_with("- OOMKilled (exit 137): 1 pod in 1 namespace"), "{out}");
         assert!(!out.contains("- api:") && !out.contains("- barcode-service:"), "{out}");
-        assert!(lines[3].contains("restarted 10 times or more: 1 pods") && lines[3].contains("prod/flaky-1 (25)"), "{out}");
+        assert!(lines[3].contains("restarted 10 times or more: 1 pods") && lines[3].contains("prod/flaky-1 (25)") && !out.contains("job-1"), "{out}");
 
         let now = chrono::DateTime::parse_from_rfc3339("2026-10-20T10:00:00Z").unwrap().with_timezone(&chrono::Utc);
+        // `uid` stands for the object's UID; the Event's own namespace can
+        // differ from the object's for a cluster-scoped one.
         let warning = |ns: &str, object: &str, kind: &str, reason: &str, count: i32, first: &str, last: &str| crate::models::EventInfo {
-            namespace: ns.into(),
+            namespace: if ns.is_empty() { "default".into() } else { ns.into() },
             involved_object: object.into(),
             object_kind: kind.into(),
+            object_namespace: ns.into(),
+            object_name: object.split_once('/').map_or(object, |(_, n)| n).into(),
+            object_uid: format!("uid-{object}"),
             reason: reason.into(),
             message: format!("{reason} happened"),
             count,
@@ -13359,6 +13413,10 @@ no endpoints available for service \"example-metrics-victoria-metrics-operator\"
             warning("prod", "Pod/web-1", "Pod", "FailedScheduling", 1, "2026-10-20T09:40:00Z", "2026-10-20T09:40:00Z"),
             warning("prod", "Pod/web-2", "Pod", "FailedScheduling", 2, "2026-10-20T09:41:00Z", "2026-10-20T09:50:00Z"),
             warning("", "Node/aks-1", "Node", "FailedScheduling", 1, "2026-10-20T09:45:00Z", "2026-10-20T09:45:00Z"),
+            // The Node again, its Event written in another namespace: one object.
+            crate::models::EventInfo { namespace: "kube-system".into(), ..warning("", "Node/aks-1", "Node", "FailedScheduling", 1, "2026-10-20T09:46:00Z", "2026-10-20T09:46:00Z") },
+            // web-1 deleted and recreated under its name: another object, read alike.
+            crate::models::EventInfo { object_uid: "uid-Pod/web-1-new".into(), ..warning("prod", "Pod/web-1", "Pod", "FailedScheduling", 1, "2026-10-20T09:55:00Z", "2026-10-20T09:55:00Z") },
             // Outside the hour: left out.
             warning("prod", "Pod/old-1", "Pod", "Unhealthy", 3, "2026-10-19T08:00:00Z", "2026-10-19T08:30:00Z"),
         ];
@@ -13366,9 +13424,57 @@ no endpoints available for service \"example-metrics-victoria-metrics-operator\"
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 2, "{out}");
         // Ranked by objects hit, kinds counted per object, not per event.
-        assert!(lines[0].starts_with("- FailedScheduling: 3 objects (Pod ×2, Node ×1), new this hour, e.g. prod/Pod/web-1"), "{out}");
+        assert!(lines[0].starts_with("- FailedScheduling: 4 objects (Pod ×3, Node ×1), new this hour, e.g. prod/Pod/web-1, prod/Pod/web-2, Node/aks-1 —"), "{out}");
         assert!(lines[1].starts_with("- BackOff: 1 object (Pod ×1), going on for 12d 0h, e.g. prod/Pod/api-1"), "{out}");
         assert!(!out.contains("675"), "a cumulative count is not shown as this hour's: {out}");
         assert_eq!(render_cluster_warnings(&Ok(vec![]), now), "(no Warning event in the last hour)");
+
+        // A kind that could not be listed is unread, not healthy.
+        let short = crate::models::WorkloadInfo {
+            kind: "StatefulSet".into(),
+            name: "pg".into(),
+            namespace: "db".into(),
+            desired: 3,
+            ready: 1,
+            updated: 3,
+            available: 1,
+            healthy: false,
+            age_days: 1,
+            age_seconds: 86_400,
+            created_at: None,
+            version: String::new(),
+            version_from_label: false,
+            images: Vec::new(),
+            chart: None,
+            failure_message: None,
+        };
+        let out = render_cluster_workloads(&Ok((vec![short], vec!["Deployments unavailable: forbidden".into()])));
+        assert_eq!(out, "- StatefulSet db/pg: 1 of 3 ready\n(Deployments unavailable: forbidden)");
+        let out = render_cluster_workloads(&Ok((Vec::new(), vec!["Deployments unavailable: forbidden".into()])));
+        assert!(out.starts_with("(all 0 of the kinds that could be listed have") && out.ends_with("\n(Deployments unavailable: forbidden)"), "{out}");
+
+        // Webhooks: no vouching for what is not checked.
+        let hook = |service: &str, ready: Option<usize>| crate::models::WebhookInfo { service_name: service.into(), failure_policy: "Fail".into(), ready_endpoints: ready, healthy: true, ..Default::default() };
+        let config = crate::models::WebhookConfigInfo { webhooks: vec![hook("svc", Some(2)), hook("", None), hook("svc", None)], healthy: true, ..Default::default() };
+        let out = render_cluster_webhooks(&Ok(vec![config]));
+        assert!(!out.contains("can reach"), "{out}");
+        assert!(out.contains("not verified: 1 call a URL, which is not checked, 1 call a Service whose endpoints could not be read"), "{out}");
+
+        // A budget allowing no disruption says whether an unready pod can still go.
+        let pdb = |policy: &str, healthy: i32| crate::models::PdbInfo {
+            namespace: "web".into(),
+            name: "api".into(),
+            current_healthy: healthy,
+            desired_healthy: 2,
+            expected_pods: 3,
+            disruptions_allowed: 0,
+            unhealthy_pod_eviction_policy: policy.into(),
+            ..Default::default()
+        };
+        let out = render_cluster_pdbs(&Ok(vec![pdb("AlwaysAllow", 1), pdb("IfHealthyBudget", 2), pdb("IfHealthyBudget", 1)]), &Ok(Vec::new()));
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines[0].ends_with("needs 2; an unready running pod can still be evicted (AlwaysAllow)"), "{out}");
+        assert!(lines[1].ends_with("the budget is met, so an unready running pod can still be evicted (IfHealthyBudget)"), "{out}");
+        assert!(lines[2].ends_with("the budget is not met, so an unready running pod cannot be evicted either (IfHealthyBudget)"), "{out}");
     }
 }

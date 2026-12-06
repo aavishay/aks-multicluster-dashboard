@@ -7504,7 +7504,7 @@ function renderClaudeDiagnosePanel(): string {
                   : isWebhookKind(d.kind)
                   ? "Each webhook's target, failurePolicy, timeout, rules, selectors and caBundle (its certificates' count and expiry), and whether it is called for its own pods or kube-system's; each Service it calls with its port, ready endpoints, the pods behind it and their readiness, the events of those not ready and error lines from their logs; the cert-manager Certificate its caBundle is injected from; Warning events anywhere that name its webhooks; and its manifest with caBundles summarised."
                   : d.kind === "Cluster"
-                  ? "What is failing across the cluster, read from the lists its tabs show: nodes not Ready, cordoned, reporting a fault or near full, and the kubelet versions; failing pods grouped by what they fail with, and pods restarting often; workloads short of replicas; the last hour's Warning events grouped by reason, with how many objects each hit and how long it has been going on; APIServices not available; admission webhooks the API server cannot reach; PodDisruptionBudgets blocking every eviction; ResourceQuotas nearly used up; namespaces stuck terminating; volume claims not bound; and NodePools not ready. Objects are named, a few per group, but nothing is read from inside them — each has its own Diagnose for that."
+                  ? "What is failing across the cluster, read from the lists its tabs show: nodes not Ready, cordoned, reporting a fault or near full, and the kubelet versions; failing pods grouped by what they fail with, and pods restarting often; workloads short of replicas; the last hour's Warning events grouped by reason, with how many objects each hit and how long it has been going on; APIServices not available; admission webhooks failing the checks made on them; PodDisruptionBudgets allowing no disruption, with whether an unready pod can still be evicted; ResourceQuotas nearly used up; namespaces stuck terminating; volume claims not bound; and NodePools not ready. Objects are named, a few per group, but nothing is read from inside them — each has its own Diagnose for that."
                   : d.kind === "PersistentVolume"
                   ? "Its phase and how long it has been in it, size, access modes, reclaim policy, source and node affinity; the claim it is bound to and whether that claim still exists and names it back; its StorageClass and CSI driver; how many nodes can use it; its VolumeAttachments; the pods that mount its claim; its events; and its manifest."
                   : d.kind === "ConfigMap" || d.kind === "Secret"
@@ -7897,15 +7897,19 @@ function renderOverview(): string {
   if (ctxs.length === 1) {
     const ov = state.overviews.get(ctxs[0]);
     if (!ov) return `<div class="text-sm text-ink-muted">Loading…</div>`;
-    if (!ov.reachable) {
-      return `<div class="rounded-md border border-status-critical/40 bg-status-critical/10 p-4 text-sm text-status-critical">Cluster unreachable: ${esc(ov.error) || "unknown error"}</div>`;
-    }
     // The cluster's own Diagnose, marked so Cmd+D on this tab — which has no
     // table, so no row to focus — clicks it. See `diagnoseFromKeyboard`.
-    return `
+    // Offered when the Overview could not be read too: that is one failed
+    // list (nodes, often a 403), and the triage reads each list on its own.
+    const diagnose = `
       <div class="mb-3 flex items-center justify-end" data-overview-diagnose>
         ${claudeDiagnoseButton(`window.__app.diagnoseCluster(${jsArg(ctxs[0])})`, "cluster")}
-      </div>
+      </div>`;
+    if (!ov.reachable) {
+      return `${diagnose}<div class="rounded-md border border-status-critical/40 bg-status-critical/10 p-4 text-sm text-status-critical">Cluster unreachable: ${esc(ov.error) || "unknown error"}</div>`;
+    }
+    return `
+      ${diagnose}
       <div class="grid grid-cols-2 gap-4 lg:grid-cols-4">
         ${statTile("Kubernetes version", ov.kubernetes_version || "—")}
         ${statTile("Nodes ready", `${ov.nodes_ready}/${ov.node_count}`, undefined, ov.nodes_ready === ov.node_count ? "good" : "critical")}
@@ -7962,7 +7966,7 @@ function renderOverview(): string {
                 return `<tr>${rowCheckboxCell("overview", ctx)}<td>${statusDot(false, true)}</td><td class="text-ink-primary">${esc(ctx)}</td><td colspan="5" class="text-ink-muted">checking…</td></tr>`;
               }
               if (!ov.reachable) {
-                return `<tr>${rowCheckboxCell("overview", ctx)}<td>${statusDot(false)}</td><td class="text-ink-primary">${esc(ctx)}</td><td colspan="5" class="text-status-critical">unreachable: ${esc(ov.error) || "unknown error"}</td></tr>`;
+                return `<tr${diagnoseAttrs({ what: "cluster", ctx, kind: "Cluster", namespace: "", name: ctx, container: "" })}>${rowCheckboxCell("overview", ctx)}<td>${statusDot(false)}</td><td class="text-ink-primary">${esc(ctx)}</td><td colspan="5" class="text-status-critical">unreachable: ${esc(ov.error) || "unknown error"}</td></tr>`;
               }
               return `
             <tr${diagnoseAttrs({ what: "cluster", ctx, kind: "Cluster", namespace: "", name: ctx, container: "" })}>

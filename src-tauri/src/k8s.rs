@@ -647,6 +647,20 @@ fn pod_failure(status: &k8s_openapi::api::core::v1::PodStatus) -> Option<(Option
         }
     }
 
+    // A pod the scheduler cannot place: Pending with no container to fail,
+    // and the reason — `Unschedulable: 0/12 nodes are available: …` — only
+    // on its PodScheduled condition.
+    if status.phase.as_deref() == Some("Pending") {
+        let unscheduled = status.conditions.iter().flatten().find(|c| c.type_ == "PodScheduled" && c.status == "False");
+        if let Some(c) = unscheduled {
+            let reason = c.reason.as_deref().filter(|r| !r.is_empty()).unwrap_or("Unschedulable");
+            return Some(match c.message.as_deref().filter(|m| !m.is_empty()) {
+                Some(m) => (None, format!("{reason}: {m}")),
+                None => (None, reason.to_string()),
+            });
+        }
+    }
+
     None
 }
 
@@ -1329,6 +1343,13 @@ fn workload_healthy(ready: i32, desired: i32) -> bool {
 }
 
 pub async fn get_workloads(context_name: &str) -> Result<Vec<WorkloadInfo>, String> {
+    get_workloads_and_errors(context_name).await.map(|(workloads, _)| workloads)
+}
+
+/// The workloads, and why each kind that could not be listed could not —
+/// the Workloads tab shows what it can, but the cluster's triage must not
+/// call a kind it never read healthy.
+pub(crate) async fn get_workloads_and_errors(context_name: &str) -> Result<(Vec<WorkloadInfo>, Vec<String>), String> {
     let client = client_for_context(context_name).await?;
 
     let deployments: Api<Deployment> = Api::all(client.clone());
@@ -1351,6 +1372,10 @@ pub async fn get_workloads(context_name: &str) -> Result<Vec<WorkloadInfo>, Stri
     if let (Err(e), Err(_), Err(_)) = (&deployments_result, &statefulsets_result, &daemonsets_result) {
         return Err(format!("Failed to list workloads: {e}"));
     }
+    let errors: Vec<String> = [("Deployments", deployments_result.as_ref().err()), ("StatefulSets", statefulsets_result.as_ref().err()), ("DaemonSets", daemonsets_result.as_ref().err())]
+        .into_iter()
+        .filter_map(|(kind, e)| e.map(|e| format!("{kind} unavailable: {e}")))
+        .collect();
 
     let mut out = Vec::new();
 
@@ -1459,7 +1484,7 @@ pub async fn get_workloads(context_name: &str) -> Result<Vec<WorkloadInfo>, Stri
     }
 
     out.sort_by(|a, b| a.healthy.cmp(&b.healthy).then_with(|| a.name.cmp(&b.name)));
-    Ok(out)
+    Ok((out, errors))
 }
 
 /// Labels that change on every revision *by construction* — they're hashes of
@@ -7576,6 +7601,30 @@ mod tests {
             pod_failure(&st),
             Some((Some("worker".to_string()), "worker: Error (exit 1)".to_string()))
         );
+    }
+
+    #[test]
+    fn a_pod_the_scheduler_cannot_place_says_why() {
+        // As the API server returns one: Pending, no container statuses, the
+        // reason only on PodScheduled.
+        let st: k8s_openapi::api::core::v1::PodStatus = serde_json::from_value(serde_json::json!({
+            "phase": "Pending",
+            "qosClass": "Burstable",
+            "conditions": [{
+                "type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+                "message": "0/12 nodes are available: 3 Insufficient memory, 9 node(s) had untolerated taint {sku: gpu}.",
+                "lastTransitionTime": "2026-12-06T10:00:00Z"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            pod_failure(&st),
+            Some((None, "Unschedulable: 0/12 nodes are available: 3 Insufficient memory, 9 node(s) had untolerated taint {sku: gpu}.".to_string()))
+        );
+        // Scheduled and waiting on its containers is not this.
+        let scheduled: k8s_openapi::api::core::v1::PodStatus =
+            serde_json::from_value(serde_json::json!({ "phase": "Pending", "conditions": [{ "type": "PodScheduled", "status": "True" }] })).unwrap();
+        assert_eq!(pod_failure(&scheduled), None);
     }
 
     #[test]

@@ -306,8 +306,9 @@ what they fail with (`CrashLoopBackOff`, `OOMKilled (exit 137)`,
 `Unschedulable`) and pods restarting often; workloads short of replicas; the
 last hour's Warning events grouped by reason, each with how many objects it hit
 and whether it is new this hour or has been going on for weeks; APIServices
-that are not available; admission webhooks the API server cannot reach;
-PodDisruptionBudgets that block every eviction; ResourceQuotas nearly used up;
+that are not available; admission webhooks failing the checks made on them
+(a webhook that calls a URL is not checked); PodDisruptionBudgets that allow no
+disruption, with whether an unready pod can still be evicted; ResourceQuotas nearly used up;
 namespaces stuck terminating; volume claims not bound; and NodePools not
 ready. It names a few objects per group and reads nothing from inside them,
 which keeps it to a couple of thousand tokens on a cluster of a thousand pods.
